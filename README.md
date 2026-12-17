@@ -72,7 +72,7 @@ python scripts/build.py
 ```
 
 The output is in `dist/`. The Windows installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php): `iscc installer\youdown.iss`.
-Every push builds Windows and Linux versions with GitHub Actions; pushing a tag like `v1.0.1` publishes a release (which the installed apps then offer as an update).
+Every push builds Windows and Linux versions with GitHub Actions; publishing a GitHub release (e.g. tag `v1.0.1`) builds the files and attaches them to it — installed apps then offer it as an update. Bump `__version__` in `youdown/__init__.py` first.
 
 ### How auto-updating works
 
