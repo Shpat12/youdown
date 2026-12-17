@@ -181,9 +181,16 @@ async def download(request: Request):
     if not items:
         raise HTTPException(400, "Nothing to download")
     base = dict(data.get("options") or {})
-    if base.get("destination") not in ("device", "library"):
-        base["destination"] = settings.get("save_to") or "device"
+    dests = jobs._destinations(base)
+    if "drive" in dests and not gdrive.is_connected():
+        raise HTTPException(400, "Connect Google Drive first (Settings → Google Drive), or untick Google Drive.")
+    base["destinations"] = dests
     base["device_id"] = data.get("device_id") or ""
+    titles = {it.get("playlist_title") or data.get("playlist_title") or "" for it in items}
+    common = titles.pop() if len(titles) == 1 else ""
+    dev = next((d["name"] for d in devices.list_devices() if d["id"] == base["device_id"]), "")
+    batch = jobs.manager.new_batch(jobs.batch_name(common, dev, len(items)), base["device_id"], dests)
+    base["batch_id"] = batch["id"]
     created = []
     for it in items:
         opts = dict(base)
@@ -191,7 +198,70 @@ async def download(request: Request):
         if data.get("playlist_title") and not it.get("playlist_title"):
             opts["playlist_title"] = data["playlist_title"]
         created.append(jobs.manager.add(it["url"], opts).public())
-    return {"jobs": created}
+    jobs.manager.batch_update(batch["id"])
+    return {"jobs": created, "batch": jobs.manager.batch_public(batch)}
+
+
+@app.get("/api/batches")
+async def list_batches():
+    return jobs.manager.list_batches()
+
+
+class _ZipStream:
+    """File-like object that hands zipfile's output to a streaming response."""
+    def __init__(self):
+        self.buf = bytearray()
+        self.pos = 0
+
+    def write(self, b):
+        self.buf += b
+        self.pos += len(b)
+        return len(b)
+
+    def tell(self):
+        return self.pos
+
+    def flush(self):
+        pass
+
+    def take(self):
+        out = bytes(self.buf)
+        self.buf.clear()
+        return out
+
+
+@app.get("/api/batches/{batch_id}/zip")
+async def batch_zip(batch_id: str):
+    """Everything of a batch as one ZIP (stored, not compressed — media is already compressed)."""
+    import zipfile
+    b = jobs.manager.batches.get(batch_id)
+    files = jobs.manager.batch_files(batch_id)
+    if not b or not files:
+        raise HTTPException(404, "Nothing to download in this batch")
+    root = b["name"]
+
+    def gen():
+        z = _ZipStream()
+        with zipfile.ZipFile(z, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for job, o in files:
+                src = Path(o["path"])
+                if not src.exists():
+                    continue
+                sub = job.options.get("playlist_title") or ""
+                arc = f"{root}/{jobs.safe_name(sub)}/{o['name']}" if sub and jobs.safe_name(sub) != root else f"{root}/{o['name']}"
+                with open(src, "rb") as fh, zf.open(zipfile.ZipInfo.from_file(src, arc), "w", force_zip64=True) as dst:
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        if len(z.buf) >= 1024 * 1024:
+                            yield z.take()
+                yield z.take()
+        yield z.take()
+
+    return StreamingResponse(gen(), media_type="application/zip", headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(root)}.zip"})
 
 
 @app.post("/api/bulk")
@@ -204,12 +274,12 @@ async def bulk(request: Request):
 
 
 @app.get("/api/jobs/{job_id}/file/{index}")
-async def job_file(job_id: str, index: int, request: Request, download: int = 1):
-    """Files of a 'save to this device' download."""
+async def job_file(job_id: str, index: int, request: Request, download: int = 1, name: str = ""):
+    """Files of a 'save to this device' download (name= renames the saved file)."""
     job = jobs.manager.jobs.get(job_id)
     if not job or index >= len(job.outputs):
         raise HTTPException(404, "This file is no longer available")
-    return _file_response(Path(job.outputs[index]["path"]), bool(download), request)
+    return _file_response(Path(job.outputs[index]["path"]), bool(download), request, name)
 
 
 @app.post("/api/jobs/{job_id}/keep")
@@ -268,14 +338,15 @@ async def get_library():
     return await threaded(library.list_items)
 
 
-def _file_response(path: Path, download: bool, request: Request):
+def _file_response(path: Path, download: bool, request: Request, name: str = ""):
     if not path or not path.exists():
         raise HTTPException(404, "File not found")
+    fname = jobs.safe_name(name, 240) if name else path.name
     headers = {}
     if download:
-        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(path.name)}"
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(fname)}"
     else:
-        headers["Content-Disposition"] = f"inline; filename*=UTF-8''{quote(path.name)}"
+        headers["Content-Disposition"] = f"inline; filename*=UTF-8''{quote(fname)}"
     return FileResponse(path, media_type=library.mime_of(path), headers=headers)
 
 
@@ -391,7 +462,8 @@ async def sse(request: Request, device: str = ""):
 
     async def stream():
         try:
-            hello = {"jobs": jobs.manager.list(), "status": server_info(request), "devices": devices.list_devices()}
+            hello = {"jobs": jobs.manager.list(), "status": server_info(request), "devices": devices.list_devices(),
+                     "batches": jobs.manager.list_batches()}
             yield f"event: hello\ndata: {json.dumps(hello)}\n\n"
             while True:
                 if await request.is_disconnected():
@@ -437,7 +509,7 @@ async def install_tool(name: str):
 @app.post("/api/tunnel/start")
 async def tunnel_start(request: Request):
     local_only(request)
-    return tunnel.start(PORT["value"])
+    return tunnel.start(auth.TUNNEL_PORT["value"] or PORT["value"])
 
 
 @app.post("/api/tunnel/stop")

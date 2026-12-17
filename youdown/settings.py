@@ -30,6 +30,7 @@ DEFAULTS = {
     "playlist_subfolder": True,
     "open_browser": True,
     "auto_tunnel": False,      # start internet access automatically
+    "tunnel_provider": "auto", # auto | cloudflare | localhostrun
     "gdrive_client_id": "",
     "gdrive_client_secret": "",
     "gdrive_folder": "YouDown",

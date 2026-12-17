@@ -99,13 +99,23 @@ def main():
     threading.Thread(target=libs.background_loop, daemon=True).start()
     if settings.get("auto_update_app"):
         threading.Thread(target=appupdate.check, daemon=True).start()
-    if settings.get("auto_tunnel"):
-        tunnel.start(port)
-
     import uvicorn
     config = uvicorn.Config(server.app, host=args.host, port=port, log_level="warning",
                             access_log=False, log_config=None, timeout_keep_alive=30)
     srv = uvicorn.Server(config)
+
+    # second listener, only on this PC, used by the internet tunnel: everything arriving
+    # here counts as "remote" and must log in with the PIN
+    from . import auth
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        tport = s.getsockname()[1]
+    auth.TUNNEL_PORT["value"] = tport
+    tsrv = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=tport, log_level="warning",
+                                         access_log=False, log_config=None, timeout_keep_alive=30))
+    threading.Thread(target=tsrv.run, daemon=True).start()
+    if settings.get("auto_tunnel"):
+        tunnel.start(tport)
 
     def open_browser():
         for _ in range(50):

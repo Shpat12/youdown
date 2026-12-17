@@ -18,8 +18,14 @@ def check_token(value) -> bool:
     return bool(value) and hmac.compare_digest(str(value), token())
 
 
+TUNNEL_PORT = {"value": 0}   # internal port only the internet tunnel connects to
+
+
 def is_remote_request(request) -> bool:
     """True for requests coming through the internet tunnel."""
+    server = request.scope.get("server") or (None, None)
+    if TUNNEL_PORT["value"] and server[1] == TUNNEL_PORT["value"]:
+        return True
     h = request.headers
     return any(k in h for k in ("cf-connecting-ip", "cf-ray", "x-forwarded-for"))
 

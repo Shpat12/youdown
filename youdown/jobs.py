@@ -303,6 +303,23 @@ def analyze_bulk(lines: list) -> dict:
 
 # --------------------------------------------------------------------------- jobs
 
+DESTINATIONS = ("device", "library", "drive")
+
+
+def _destinations(options: dict) -> list:
+    d = options.get("destinations")
+    if isinstance(d, str):
+        d = [d]
+    if not d:
+        d = [options.get("destination") or settings.get("save_to") or "device"]
+    d = [x for x in d if x in DESTINATIONS]
+    return d or ["device"]
+
+
+def safe_name(name: str, limit=120) -> str:
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").strip(" .")[:limit] or "YouDown"
+
+
 class Job:
     def __init__(self, url: str, options: dict):
         self.id = secrets.token_urlsafe(8)
@@ -311,9 +328,12 @@ class Job:
         self.title = options.get("title") or url
         self.thumbnail = options.get("thumbnail") or ""
         self.mode = options.get("mode", "video")
-        self.destination = "library" if options.get("destination") == "library" else "device"
+        self.destinations = _destinations(options)
         self.device_id = options.get("device_id") or ""
+        self.batch_id = options.get("batch_id") or ""
         self.outputs = []      # files waiting in the outbox for the device
+        self.drive = None      # {"status", "progress", "links": [...], "error"}
+        self.warnings = []
         self.info_meta = {}
         self.status = "queued"   # queued, running, processing, done, error, cancelled
         self.progress = 0.0
@@ -332,11 +352,15 @@ class Job:
         self._last_pub = 0.0
         self._finished_parts = 0
 
+    @property
+    def destination(self):  # kept for older clients
+        return "device" if "device" in self.destinations else self.destinations[0]
+
     def public(self) -> dict:
         return {k: getattr(self, k) for k in (
             "id", "url", "title", "thumbnail", "mode", "status", "progress", "speed", "eta",
             "downloaded", "total", "part", "parts", "stage", "error", "library_id", "created",
-            "destination", "device_id")} | {
+            "destination", "destinations", "device_id", "batch_id", "warnings", "drive")} | {
             "playlist": self.options.get("playlist_title") or "",
             "outputs": [{k: v for k, v in o.items() if k != "path"} for o in self.outputs]}
 
@@ -393,7 +417,72 @@ class Job:
             self.publish(force=True)
 
 
-def build_opts(job: Job, folder: Path) -> dict:
+# ---------------------------------------------------------------- subtitles
+
+def _want_subs(job: Job) -> dict:
+    """Subtitle request of a job ({} = none)."""
+    o = job.options
+    subs = dict(o.get("subtitles") or {})
+    if job.mode == "subtitles":
+        subs.update(save=True, embed=False)
+    if not subs.get("langs") or not (subs.get("save") or subs.get("embed")):
+        return {}
+    if job.mode != "video":
+        subs["embed"] = False
+        subs["save"] = True
+    return subs
+
+
+def pick_sub_langs(info: dict, wanted: list, allow_auto=True):
+    """Best available subtitle track for each wanted language.
+
+    'en' matches en, en-US, en-GB … ; for auto captions the original track
+    (en-orig) is preferred because translated ones are slow and get rate limited.
+    Returns (picked_keys, missing_langs).
+    """
+    manual = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
+    auto = info.get("automatic_captions") or {} if allow_auto else {}
+    picked, missing = [], []
+
+    def base(k):
+        return k.split("-")[0].lower()
+
+    for w in wanted:
+        wb = base(w)
+        choice = None
+        if w in manual:
+            choice = w
+        else:
+            near = sorted(k for k in manual if base(k) == wb)
+            if near:
+                choice = near[0]
+        if not choice and auto:
+            for cand in (w + "-orig", w, wb + "-orig", wb):
+                if cand in auto:
+                    choice = cand
+                    break
+        if choice and choice not in picked:
+            picked.append(choice)
+        elif not choice:
+            missing.append(w)
+    return picked, missing
+
+
+def available_sub_names(info: dict) -> str:
+    keys = [k for k in (info.get("subtitles") or {}) if k != "live_chat"]
+    orig = [k[:-5] for k in (info.get("automatic_captions") or {}) if k.endswith("-orig")]
+    txt = ", ".join(keys[:12]) or "none"
+    if orig:
+        txt += f" (auto-generated: {', '.join(orig)})"
+    return txt
+
+
+def _is_sub_error(e) -> bool:
+    m = str(e).lower()
+    return "subtitle" in m or "timedtext" in m
+
+
+def build_opts(job: Job, folder: Path, with_subs=True) -> dict:
     o = job.options
     mode = job.mode
     opts = base_opts(job)
@@ -414,9 +503,8 @@ def build_opts(job: Job, folder: Path) -> dict:
     })
     pps = []
 
-    subs = o.get("subtitles") or {}
-    thumb = o.get("thumbnail_opts") or {}
-    want_subs = bool(subs.get("langs")) and (subs.get("embed") or subs.get("save"))
+    subs = _want_subs(job) if with_subs else {}
+    thumb = dict(o.get("thumbnail_opts") or {})
     want_meta = o.get("metadata", True)
 
     if mode == "video":
@@ -446,7 +534,6 @@ def build_opts(job: Job, folder: Path) -> dict:
             sort += ["vcodec:vp9", "acodec:opus"]
         opts["format_sort"] = sort
         opts["merge_output_format"] = f"{container}/mkv" if container != "mkv" else "mkv"
-        # make sure the final file uses the chosen container even when nothing was merged
         remux = {"mp4": "mp4", "mkv": "mkv", "webm": "webm>webm/mkv"}[container]
         pps.append({"key": "FFmpegVideoRemuxer", "preferedformat": remux})
     elif mode == "audio":
@@ -459,18 +546,17 @@ def build_opts(job: Job, folder: Path) -> dict:
                     "preferredquality": "0" if aq == "best" else aq})
     elif mode == "subtitles":
         opts["skip_download"] = True
-        want_subs = True
-        subs = dict(subs, save=True, embed=False)
     elif mode == "thumbnail":
         opts["skip_download"] = True
         thumb = dict(thumb, save=True, embed=False)
 
-    if want_subs:
+    if subs:
         opts["writesubtitles"] = True
         opts["writeautomaticsub"] = subs.get("auto", True)
-        opts["subtitleslangs"] = subs.get("langs") or ["en"]
+        opts["subtitleslangs"] = list(subs["langs"])  # narrowed per video in run_job
+        opts["sleep_interval_subtitles"] = 1           # be gentle: YouTube rate-limits subtitles
         sfmt = subs.get("format") or "srt"
-        opts["subtitlesformat"] = "srt/vtt/best" if sfmt == "srt" else f"{sfmt}/best"
+        opts["subtitlesformat"] = "srt/vtt/best" if sfmt == "srt" else f"{sfmt}/vtt/best"
         if sfmt in ("srt", "vtt", "ass", "lrc") and tools.find("ffmpeg"):
             pps.append({"key": "FFmpegSubtitlesConvertor", "format": sfmt, "when": "before_dl"})
         if subs.get("embed") and mode == "video":
@@ -493,18 +579,13 @@ def build_opts(job: Job, folder: Path) -> dict:
     return opts
 
 
-def _target_folder(job: Job) -> Path:
-    if job.destination == "device":
-        folder = OUTBOX / job.id
-        folder.mkdir(parents=True, exist_ok=True)
-        return folder
+def _library_folder(job: Job) -> Path:
     root = settings.download_dir()
     sub = {"video": "Videos", "audio": "Music", "subtitles": "Subtitles", "thumbnail": "Thumbnails"}[job.mode]
     folder = root / sub
     pl = job.options.get("playlist_title")
     if pl and settings.get("playlist_subfolder"):
-        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", pl).strip(" .")[:120] or "Playlist"
-        folder = folder / safe
+        folder = folder / safe_name(pl)
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -543,28 +624,97 @@ def _cleanup_partials(base: str):
                 pass
 
 
-def _strip_audio(path: Path):
-    """Remove audio streams (when the site only offered video+audio in one file)."""
+def _ffmpeg(args) -> bool:
     import subprocess
     ff = tools.find("ffmpeg")
     if not ff:
-        return
-    tmp = path.with_name(path.stem + ".noaudio" + path.suffix)
+        return False
     flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
-    r = subprocess.run([str(ff), "-y", "-loglevel", "error", "-i", str(path), "-map", "0", "-map", "-0:a",
-                        "-c", "copy", str(tmp)], capture_output=True, creationflags=flags)
-    if r.returncode == 0 and tmp.exists():
+    r = subprocess.run([str(ff), "-y", "-loglevel", "error"] + args, capture_output=True, creationflags=flags)
+    return r.returncode == 0
+
+
+def _strip_audio(path: Path):
+    """Remove audio streams (when the site only offered video+audio in one file)."""
+    tmp = path.with_name(path.stem + ".noaudio" + path.suffix)
+    if _ffmpeg(["-i", str(path), "-map", "0", "-map", "-0:a", "-c", "copy", str(tmp)]) and tmp.exists():
         os.replace(tmp, path)
     else:
         tmp.unlink(missing_ok=True)
 
 
+def _embed_subs(media: Path, subs: list) -> bool:
+    """Mux subtitle files into a video after the fact (used when subtitles came in a 2nd pass)."""
+    if not subs:
+        return False
+    codec = {".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text", ".webm": "webvtt"}.get(media.suffix.lower(), "srt")
+    tmp = media.with_name(media.stem + ".subs" + media.suffix)
+    args = ["-i", str(media)]
+    for s in subs:
+        args += ["-i", str(s)]
+    args += ["-map", "0"]
+    for n in range(len(subs)):
+        args += ["-map", str(n + 1)]
+    args += ["-c", "copy", "-c:s", codec]
+    for n, s in enumerate(subs):
+        lang = s.suffixes[-2].lstrip(".") if len(s.suffixes) >= 2 else ""
+        if lang:
+            args += [f"-metadata:s:s:{n}", f"language={lang.split('-')[0]}"]
+    args.append(str(tmp))
+    if _ffmpeg(args) and tmp.exists():
+        os.replace(tmp, media)
+        return True
+    tmp.unlink(missing_ok=True)
+    return False
+
+
+def _subs_pass(job: Job, folder: Path, langs: list, subs: dict) -> list:
+    """Download only the subtitles, retrying with pauses when YouTube rate-limits (HTTP 429)."""
+    yt = ytdlp()
+    opts = base_opts(job)
+    name = Path(job._base).name if getattr(job, "_base", None) else "%(title).180B"
+    opts.update({
+        "paths": {"home": str(folder), "temp": str(TMP_DIR / job.id)},
+        "outtmpl": {"default": name + ".%(ext)s", "subtitle": name + ".%(ext)s"},
+        "skip_download": True, "noplaylist": True, "overwrites": True, "updatetime": False,
+        "writesubtitles": True, "writeautomaticsub": subs.get("auto", True), "subtitleslangs": langs,
+        "subtitlesformat": "srt/vtt/best" if (subs.get("format") or "srt") == "srt" else f"{subs.get('format')}/vtt/best",
+        "sleep_interval_subtitles": 2,
+    })
+    sfmt = subs.get("format") or "srt"
+    if sfmt in ("srt", "vtt", "ass", "lrc") and tools.find("ffmpeg"):
+        opts["postprocessors"] = [{"key": "FFmpegSubtitlesConvertor", "format": sfmt, "when": "before_dl"}]
+    last = None
+    for wait in (0, 8, 25, 60):
+        if job.cancel_flag:
+            raise Cancelled()
+        if wait:
+            job.stage = f"Subtitles busy - retrying in {wait}s"
+            job.publish(force=True)
+            time.sleep(wait)
+        before = _snapshot(str(folder / name))
+        try:
+            with yt.YoutubeDL(opts) as ydl:
+                ydl.download([job.url])
+            files = [f for f in _collect(str(folder / name), before) if library.kind_of(f) == "subtitle"]
+            return files
+        except Exception as e:
+            last = e
+            if "429" not in str(e) and "Too Many" not in str(e):
+                break
+    raise RuntimeError(clean_error(last) if last else "subtitles failed")
+
+
+# ---------------------------------------------------------------- running a job
+
 def run_job(job: Job):
     yt = ytdlp()
     base = None
     before = {}
+    staging = OUTBOX / job.id
     try:
-        needs_ffmpeg = job.mode in ("video", "audio") or job.options.get("subtitles", {}).get("langs")
+        subs = _want_subs(job)
+        needs_ffmpeg = job.mode in ("video", "audio") or bool(subs)
         if needs_ffmpeg and not tools.find("ffmpeg"):
             job.stage = "Installing FFmpeg (first run only)"
             job.status = "running"
@@ -577,12 +727,15 @@ def run_job(job: Job):
                 tools.ensure("deno")
             except Exception:
                 pass
-        folder = _target_folder(job)
-        opts = build_opts(job, folder)
+        staging.mkdir(parents=True, exist_ok=True)
         job.status = "running"
         job.stage = "Fetching info"
         job.publish(force=True)
-        for attempt in range(2):
+
+        with_subs = bool(subs)
+        sub_langs, info, result = [], {}, None
+        for attempt in range(3):
+            opts = build_opts(job, staging, with_subs=with_subs)
             try:
                 with yt.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(job.url, download=False)
@@ -592,8 +745,21 @@ def run_job(job: Job):
                     job.thumbnail = job.thumbnail or info.get("thumbnail") or ""
                     if job.mode in ("video", "audio"):
                         job.parts = max(1, len(info.get("requested_formats") or [None]))
+                    if with_subs:
+                        sub_langs, missing = pick_sub_langs(info, subs["langs"], subs.get("auto", True))
+                        if missing and not any(w.startswith("No subtitles in") for w in job.warnings):
+                            job.warnings.append(f"No subtitles in {', '.join(missing)} for this video. "
+                                                f"Available: {available_sub_names(info)}")
+                        if not sub_langs:
+                            if job.mode == "subtitles":
+                                raise RuntimeError(f"This video has no subtitles in {', '.join(subs['langs'])}. "
+                                                   f"Available: {available_sub_names(info)}")
+                            with_subs = False
+                            continue  # download again without any subtitle steps
+                        ydl.params["subtitleslangs"] = sub_langs
                     job.publish(force=True)
                     base = str(Path(ydl.prepare_filename(info)).with_suffix(""))
+                    job._base = base
                     before = _snapshot(base)
                     result = ydl.process_ie_result(ydl.sanitize_info(info), download=True)
                     if result:
@@ -602,24 +768,48 @@ def run_job(job: Job):
             except Cancelled:
                 raise
             except Exception as e:
-                # YouTube links sometimes expire / get a 403: fetch fresh links once and retry
-                if attempt == 0 and not job.cancel_flag and "403" in str(e):
+                if job.cancel_flag:
+                    raise Cancelled()
+                if with_subs and _is_sub_error(e) and job.mode != "subtitles":
+                    # subtitles failed (often "429 Too Many Requests"): get the media first,
+                    # subtitles in a separate, patient pass afterwards
+                    log.info("Subtitle step failed (%s) - continuing without, retrying subs later", e)
+                    with_subs = False
+                    job._sub_retry = True
+                    job._finished_parts = 0
+                    continue
+                if "403" in str(e) and attempt == 0:
                     log.info("Got 403, retrying %s with fresh links", job.url)
                     job._finished_parts = 0
                     job.stage = "Retrying"
                     job.publish(force=True)
                     time.sleep(2)
                     continue
+                if job.mode == "subtitles" and ("429" in str(e) or "Too Many" in str(e)):
+                    _subs_pass(job, staging, sub_langs or subs["langs"], subs)
+                    break
                 raise
-        files = _collect(base, before)
-        if job.mode == "video":
-            wanted = ("video",)
-        elif job.mode == "audio":
-            wanted = ("audio",)
-        elif job.mode == "subtitles":
-            wanted = ("subtitle",)
-        else:
-            wanted = ("image",)
+        files = _collect(base, before) if base else []
+
+        # subtitles that failed the first time: separate pass with retries
+        if getattr(job, "_sub_retry", False) and sub_langs:
+            try:
+                got = _subs_pass(job, staging, sub_langs, subs)
+                if subs.get("embed") and job.mode == "video":
+                    media = next((f for f in files if library.kind_of(f) == "video"), None)
+                    if media and _embed_subs(media, got) and not subs.get("save"):
+                        for g in got:
+                            g.unlink(missing_ok=True)
+                        got = []
+                files += [g for g in got if g not in files]
+            except Cancelled:
+                raise
+            except Exception as e:
+                job.warnings.append("Subtitles skipped: YouTube is limiting subtitle downloads right now "
+                                    f"({str(e)[:120]}). Try again in a few minutes.")
+            files = _collect(base, before)
+
+        wanted = {"video": ("video",), "audio": ("audio",), "subtitles": ("subtitle",), "thumbnail": ("image",)}[job.mode]
         prefer = {"video": job.options.get("container") or "mp4", "audio": job.options.get("audio_format") or "",
                   "subtitles": (job.options.get("subtitles") or {}).get("format") or "",
                   "thumbnail": (job.options.get("thumbnail_opts") or {}).get("format") or ""}[job.mode]
@@ -628,22 +818,16 @@ def run_job(job: Job):
         if job.mode == "video" and not main:
             main = next((f for f in files if library.kind_of(f) == "audio"), None)
         if not main:
-            raise RuntimeError("Nothing was downloaded (no matching subtitles/thumbnail?)")
+            raise RuntimeError("Nothing was downloaded" + (" (no subtitles in that language?)" if job.mode == "subtitles" else ""))
         if job.mode == "video" and not job.options.get("include_audio", True):
             _strip_audio(main)
         extras = [f for f in files if f != main]
         job.info_meta = {"title": job.title, "url": job.url, "uploader": info.get("uploader") or info.get("channel"),
                          "duration": info.get("duration"), "thumbnail": info.get("thumbnail"),
                          "playlist": job.options.get("playlist_title") or ""}
-        if job.destination == "device":
-            job.outputs = [{"index": i, "name": f.name, "size": f.stat().st_size, "kind": library.kind_of(f),
-                            "path": str(f)} for i, f in enumerate([main] + extras)]
-            job.stage = "Ready to save"
-        else:
-            item = library.add(main, extras, job.info_meta)
-            job.library_id = item["id"]
-            job.stage = "Completed"
+        _deliver(job, main, extras)
         job.status, job.progress = "done", 100.0
+        job.stage = "Completed"
     except Cancelled:
         job.status, job.stage = "cancelled", "Cancelled"
         if base:
@@ -657,30 +841,88 @@ def run_job(job: Job):
             log.exception("Job failed")
             job.status, job.error, job.stage = "error", clean_error(e), "Failed"
     shutil.rmtree(TMP_DIR / job.id, ignore_errors=True)
-    if job.destination == "device" and job.status != "done":
-        shutil.rmtree(OUTBOX / job.id, ignore_errors=True)
+    if job.status != "done" or not job.outputs:
+        shutil.rmtree(staging, ignore_errors=True)
     job.publish(force=True)
+    manager.batch_update(job.batch_id)
+
+
+def _deliver(job: Job, main: Path, extras: list):
+    """Send the finished files to every destination the user picked."""
+    files = [main] + extras
+    dests = list(job.destinations)
+    if "drive" in dests:
+        try:
+            _to_drive(job, files)
+        except Cancelled:
+            raise
+        except Exception as e:
+            log.error("Drive upload failed: %s", e)
+            job.drive = {"status": "error", "progress": 0, "links": [], "error": str(e)[:300]}
+            if dests == ["drive"]:
+                dests.append("library")  # don't lose the file
+                job.warnings.append("Google Drive upload failed, so the file was kept in the library on the PC: "
+                                    + str(e)[:150])
+            else:
+                job.warnings.append("Google Drive upload failed: " + str(e)[:150])
+    if "library" in dests:
+        folder = _library_folder(job)
+        placed = []
+        for f in files:
+            dest = folder / f.name
+            if "device" in dests:
+                shutil.copy2(f, dest)
+            else:
+                shutil.move(str(f), str(dest))
+            placed.append(dest)
+        item = library.add(placed[0], placed[1:], job.info_meta)
+        job.library_id = item["id"]
+    if "device" in dests:
+        job.outputs = [{"index": i, "name": f.name, "size": f.stat().st_size, "kind": library.kind_of(f),
+                        "path": str(f)} for i, f in enumerate(files) if f.exists()]
+
+
+def _to_drive(job: Job, files: list):
+    from . import gdrive
+    if not gdrive.is_connected():
+        raise RuntimeError("Google Drive is not connected (Settings → Google Drive)")
+    folder = manager.batch_drive_folder(job.batch_id, job)
+    total = sum(f.stat().st_size for f in files) or 1
+    done_before = 0
+    job.drive = {"status": "uploading", "progress": 0, "links": [], "error": "", "folder": folder["link"]}
+    job.status, job.stage = "processing", "Uploading to Google Drive"
+    job.publish(force=True)
+    for f in files:
+        def prog(sent, size, base=done_before):
+            if job.cancel_flag:
+                raise Cancelled()
+            job.drive["progress"] = round((base + sent) * 100 / total, 1)
+            job.stage = f"Uploading to Google Drive {job.drive['progress']:.0f}%"
+            job.publish()
+        res = gdrive.upload_path(f, folder["id"], prog)
+        job.drive["links"].append({"name": f.name, "link": res["link"]})
+        done_before += f.stat().st_size
+    job.drive.update(status="done", progress=100)
 
 
 def keep_in_library(job: Job) -> dict:
-    """Move a 'this device' download into the library on the PC."""
-    if job.destination != "device" or not job.outputs:
+    """Copy a 'this device' download into the library on the PC."""
+    if not job.outputs:
         raise RuntimeError("Nothing to keep")
-    tmp = Job(job.url, dict(job.options, destination="library"))
-    tmp.mode = job.mode
-    folder = _target_folder(tmp)
-    moved = []
+    folder = _library_folder(job)
+    placed = []
     for o in job.outputs:
         src = Path(o["path"])
         if src.exists():
             dest = folder / src.name
-            shutil.move(str(src), str(dest))
-            moved.append(dest)
-    if not moved:
+            shutil.copy2(src, dest)
+            placed.append(dest)
+    if not placed:
         raise RuntimeError("The file is gone (it was already cleaned up)")
-    item = library.add(moved[0], moved[1:], job.info_meta or {"title": job.title, "url": job.url})
-    shutil.rmtree(OUTBOX / job.id, ignore_errors=True)
-    job.outputs, job.destination, job.library_id, job.stage = [], "library", item["id"], "Saved to library"
+    item = library.add(placed[0], placed[1:], job.info_meta or {"title": job.title, "url": job.url})
+    if "library" not in job.destinations:
+        job.destinations.append("library")
+    job.library_id = item["id"]
     job.publish(force=True)
     return item
 
@@ -701,9 +943,21 @@ def cleanup_outbox():
             pass
 
 
+# ---------------------------------------------------------------- batches
+
+def batch_name(playlist_title: str, device_name: str, count: int) -> str:
+    """Folder name for a batch: the playlist's name, or today's date (+ the device)."""
+    if playlist_title:
+        return safe_name(playlist_title)
+    day = time.strftime("%Y-%m-%d")
+    dev = f" - {safe_name(device_name, 40)}" if device_name else ""
+    return f"YouDown {day}{dev}"
+
+
 class Manager:
     def __init__(self):
         self.jobs: dict = {}
+        self.batches: dict = {}
         self.lock = threading.RLock()
         self.ytdlp_lock = threading.RLock()
         self.running = 0
@@ -711,10 +965,71 @@ class Manager:
     def busy(self) -> bool:
         return self.running > 0
 
+    # batches ------------------------------------------------------------
+    def new_batch(self, name: str, device_id: str, destinations: list) -> dict:
+        b = {"id": secrets.token_urlsafe(6), "name": name, "created": time.time(), "device_id": device_id,
+             "destinations": destinations, "job_ids": [],
+             "drive": {"status": "", "link": "", "error": ""}}
+        with self.lock:
+            self.batches[b["id"]] = b
+        return b
+
+    def batch_public(self, b: dict) -> dict:
+        js = [self.jobs[j] for j in b["job_ids"] if j in self.jobs]
+        finished = [j for j in js if j.status in ("done", "error", "cancelled")]
+        return {k: b[k] for k in ("id", "name", "created", "device_id", "destinations", "drive")} | {
+            "total": len(js), "done": sum(j.status == "done" for j in js),
+            "failed": sum(j.status in ("error", "cancelled") for j in js),
+            "finished": bool(js) and len(finished) == len(js),
+            "files": sum(len(j.outputs) for j in js), "job_ids": [j.id for j in js]}
+
+    def batch_update(self, batch_id: str):
+        b = self.batches.get(batch_id)
+        if b:
+            events.publish("batch", self.batch_public(b))
+
+    def batch_drive_folder(self, batch_id: str, job: Job) -> dict:
+        """The public Drive folder of a batch (created on first use)."""
+        from . import gdrive
+        b = self.batches.get(batch_id) or {"name": batch_name(job.options.get("playlist_title"), "", 1),
+                                            "drive": {}}
+        with self.lock:
+            if b["drive"].get("id"):
+                return {"id": b["drive"]["id"], "link": b["drive"]["link"]}
+            try:
+                root = gdrive.ensure_folder(settings.get("gdrive_folder") or "YouDown")
+                f = gdrive.ensure_folder(b["name"], root["id"], public=True)
+                b["drive"] = {"status": "ready", "id": f["id"], "link": f["link"], "error": ""}
+            except Exception as e:
+                b["drive"] = {"status": "error", "link": "", "error": str(e)[:200]}
+                raise
+        if batch_id:
+            self.batch_update(batch_id)
+        return f
+
+    def batch_files(self, batch_id: str) -> list:
+        b = self.batches.get(batch_id)
+        out = []
+        for jid in (b or {}).get("job_ids", []):
+            j = self.jobs.get(jid)
+            if j:
+                for o in j.outputs:
+                    out.append((j, o))
+        return out
+
+    def list_batches(self):
+        with self.lock:
+            bs = sorted(self.batches.values(), key=lambda b: -b["created"])[:30]
+            return [self.batch_public(b) for b in bs]
+
+    # jobs ---------------------------------------------------------------
     def add(self, url: str, options: dict) -> Job:
         job = Job(url, options)
         with self.lock:
             self.jobs[job.id] = job
+            b = self.batches.get(job.batch_id)
+            if b:
+                b["job_ids"].append(job.id)
         job.publish(force=True)
         self._pump()
         return job
@@ -749,6 +1064,7 @@ class Manager:
         job.cancel_flag = True
         if job.status == "queued":
             job.status, job.stage = "cancelled", "Cancelled"
+            self.batch_update(job.batch_id)
         job.publish(force=True)
 
     def retry(self, job_id: str):
@@ -765,6 +1081,8 @@ class Manager:
             self.jobs.pop(job_id, None)
         shutil.rmtree(OUTBOX / job_id, ignore_errors=True)
         events.publish("job_removed", {"id": job_id})
+        if job:
+            self.batch_update(job.batch_id)
 
     def clear_finished(self):
         with self.lock:
@@ -773,6 +1091,10 @@ class Manager:
                     self.jobs.pop(jid)
                     shutil.rmtree(OUTBOX / jid, ignore_errors=True)
                     events.publish("job_removed", {"id": jid})
+            for bid, b in list(self.batches.items()):
+                if not any(j in self.jobs for j in b["job_ids"]):
+                    self.batches.pop(bid)
+                    events.publish("batch_removed", {"id": bid})
 
     def list(self):
         with self.lock:

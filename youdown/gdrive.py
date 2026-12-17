@@ -201,14 +201,85 @@ def _api_json(method, url, body=None, token=None, headers=None):
         return json.loads(raw) if raw else {}
 
 
+_folders: dict = {}
+_folder_lock = threading.Lock()
+
+
+def _q(v: str) -> str:
+    return v.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def ensure_folder(name: str, parent: str = None, public: bool = False) -> dict:
+    """Find or create a folder by name (inside parent). Returns {'id', 'link'}."""
+    key = (name, parent, public)
+    with _folder_lock:
+        if key in _folders:
+            return _folders[key]
+        q = f"name = '{_q(name)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        if parent:
+            q += f" and '{parent}' in parents"
+        res = _api_json("GET", f"{API}/files?q={urllib.parse.quote(q)}&fields=files(id)")
+        if res.get("files"):
+            fid = res["files"][0]["id"]
+        else:
+            body = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
+            if parent:
+                body["parents"] = [parent]
+            fid = _api_json("POST", f"{API}/files?fields=id", body)["id"]
+        if public:
+            try:
+                _api_json("POST", f"{API}/files/{fid}/permissions", {"role": "reader", "type": "anyone"})
+            except Exception as e:
+                log.warning("Could not make folder public: %s", e)
+        out = {"id": fid, "link": f"https://drive.google.com/drive/folders/{fid}"}
+        _folders[key] = out
+        return out
+
+
 def _folder_id() -> str:
-    name = settings.get("gdrive_folder") or "YouDown"
-    q = urllib.parse.quote(f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false")
-    res = _api_json("GET", f"{API}/files?q={q}&fields=files(id)")
-    if res.get("files"):
-        return res["files"][0]["id"]
-    return _api_json("POST", f"{API}/files?fields=id",
-                     {"name": name, "mimeType": "application/vnd.google-apps.folder"})["id"]
+    return ensure_folder(settings.get("gdrive_folder") or "YouDown")["id"]
+
+
+def is_connected() -> bool:
+    return bool((settings.get("gdrive_token") or {}).get("refresh_token"))
+
+
+def upload_path(path: Path, parent: str, progress=None, share: bool = False) -> dict:
+    """Upload one file (resumable, chunked). Returns {'id', 'link'}."""
+    size = path.stat().st_size
+    meta = {"name": path.name, "parents": [parent]}
+    token = _access_token()
+    req_h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8",
+             "X-Upload-Content-Type": library.mime_of(path), "X-Upload-Content-Length": str(size)}
+    with net.open_url(f"{UPLOAD}?uploadType=resumable&fields=id", data=json.dumps(meta).encode(),
+                      headers=req_h, method="POST") as r:
+        session = r.headers["Location"]
+    sent, result = 0, None
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(CHUNK)
+            end = sent + len(chunk) - 1
+            h = {"Content-Length": str(len(chunk)),
+                 "Content-Range": f"bytes {sent}-{end}/{size}" if size else "bytes */0"}
+            try:
+                with net.open_url(session, data=chunk, headers=h, method="PUT", timeout=300) as r:
+                    result = json.loads(r.read() or b"{}")
+                    sent = size
+            except Exception as e:
+                if getattr(e, "code", None) != 308:  # 308 = chunk stored, send the next one
+                    raise
+                sent = end + 1
+            if progress:
+                progress(sent, size)
+            if result is not None or size == 0:
+                break
+    fid = result["id"]
+    if share:
+        try:
+            _api_json("POST", f"{API}/files/{fid}/permissions", {"role": "reader", "type": "anyone"})
+        except Exception as e:
+            log.warning("Could not create share link: %s", e)
+    return {"id": fid, "link": f"https://drive.google.com/file/d/{fid}/view"}
 
 
 def upload(item_id: str, extra: int = -1) -> str:
@@ -226,46 +297,19 @@ def upload(item_id: str, extra: int = -1) -> str:
 
 def _upload(key, item_id, path: Path, extra):
     u = uploads[key]
+    last = [0.0]
+
+    def prog(done, total):
+        if time.time() - last[0] > 0.5:
+            last[0] = time.time()
+            u["progress"] = round(done * 100 / total, 1) if total else 100
+            events.publish("gdrive_upload", u)
+
     try:
-        size = path.stat().st_size
-        meta = {"name": path.name, "parents": [_folder_id()]}
-        token = _access_token()
-        req_h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8",
-                 "X-Upload-Content-Type": library.mime_of(path), "X-Upload-Content-Length": str(size)}
-        with net.open_url(f"{UPLOAD}?uploadType=resumable", data=json.dumps(meta).encode(), headers=req_h,
-                          method="POST") as r:
-            session = r.headers["Location"]
-        sent = 0
-        result = None
-        with open(path, "rb") as f:
-            while sent < size or size == 0:
-                chunk = f.read(CHUNK)
-                end = sent + len(chunk) - 1
-                h = {"Content-Length": str(len(chunk)),
-                     "Content-Range": f"bytes {sent}-{end}/{size}" if size else "bytes */0"}
-                try:
-                    with net.open_url(session, data=chunk, headers=h, method="PUT", timeout=300) as r:
-                        result = json.loads(r.read() or b"{}")
-                        sent = size
-                except Exception as e:
-                    if getattr(e, "code", None) == 308:  # resume incomplete - continue
-                        sent = end + 1
-                    else:
-                        raise
-                u["progress"] = round(sent * 100 / size, 1) if size else 100
-                events.publish("gdrive_upload", u)
-                if size == 0:
-                    break
-        file_id = result["id"]
-        link = f"https://drive.google.com/file/d/{file_id}/view"
-        if settings.get("gdrive_share_link"):
-            try:
-                _api_json("POST", f"{API}/files/{file_id}/permissions", {"role": "reader", "type": "anyone"})
-            except Exception as e:
-                log.warning("Could not create share link: %s", e)
-        u.update(status="done", progress=100, link=link)
+        res = upload_path(path, _folder_id(), prog, share=bool(settings.get("gdrive_share_link")))
+        u.update(status="done", progress=100, link=res["link"])
         if extra < 0:
-            library.set_field(item_id, "gdrive", link)
+            library.set_field(item_id, "gdrive", res["link"])
     except Exception as e:
         log.error("Drive upload failed: %s", e)
         u.update(status="error", error=str(e))

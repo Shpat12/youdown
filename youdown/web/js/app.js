@@ -80,6 +80,7 @@ const S = {
   uploads: {},
   langFilter: '',
   bulk: !!localStorage.getItem('yd-bulk'),
+  batches: new Map(),
   bulkText: '',
 };
 
@@ -239,12 +240,25 @@ function connectEvents() {
     S.jobs = new Map(d.jobs.map((j) => [j.id, j]));
     S.status = d.status;
     S.devices = d.devices || [];
+    S.batches = new Map((d.batches || []).map((b) => [b.id, b]));
     S.jobs.forEach(deliver);
+    S.batches.forEach(deliverBatch);
     updateBadges();
     if (S.route === 'devices') renderDeviceList();
     if (S.route === 'queue') renderPage();
   });
   on('job', onJob);
+  on('batch', (b) => {
+    const prev = S.batches.get(b.id);
+    S.batches.set(b.id, b);
+    if (b.drive && b.drive.link && !(prev && prev.drive && prev.drive.link)) {
+      toast(`<b>Google Drive folder ready</b><div class="small muted">${esc(b.name)} — anyone with the link can download</div>`, 'ok',
+        { icon: 'cloud', duration: 10000, action: 'Copy link', onAction: () => copyText(b.drive.link) });
+    }
+    deliverBatch(b);
+    if (S.route === 'queue') { const el = $('#batch-' + b.id); if (el) el.outerHTML = batchCard(b); else renderPage(true); }
+  });
+  on('batch_removed', (d) => { S.batches.delete(d.id); $('#batch-' + d.id)?.remove(); });
   on('job_removed', (d) => { S.jobs.delete(d.id); $('#job-' + d.id)?.remove(); updateBadges(); if (S.route === 'queue' && !S.jobs.size) renderPage(); });
   on('library', (d) => {
     if (d.action === 'add') S.library.unshift(d.item);
@@ -278,7 +292,7 @@ function softRefresh(routes) {
 function onJob(j) {
   const prev = S.jobs.get(j.id);
   S.jobs.set(j.id, j);
-  if (j.status === 'done' && j.destination === 'device') {
+  if (j.status === 'done' && (j.destinations || []).includes('device')) {
     deliver(j);
   } else if (j.status === 'done' && prev && prev.status !== 'done') {
     toast(`<b>Downloaded</b><div class="small muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(j.title)}</div>`,
@@ -302,12 +316,141 @@ function saveFile(href) {
   document.body.appendChild(a); a.click(); a.remove();
 }
 function deliver(j) {
-  if (j.destination !== 'device' || j.status !== 'done' || !j.outputs || !j.outputs.length) return;
+  if (!(j.destinations || [j.destination]).includes('device') || j.status !== 'done' || !j.outputs || !j.outputs.length) return;
   if (j.device_id !== S.deviceId || delivered.has(j.id)) return;
+  const b = S.batches.get(j.batch_id);
+  if (b && b.total > 1) return;  // part of a batch: saved together as a folder
   delivered.add(j.id);
   localStorage.setItem('yd-delivered', JSON.stringify(Array.from(delivered).slice(-500)));
   j.outputs.forEach((o, n) => setTimeout(() => saveFile(`/api/jobs/${j.id}/file/${o.index}`), n * 900));
   toast(`<b>Saving to this device</b><div class="small muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(j.title)}</div>`, 'ok', { icon: 'download' });
+}
+
+// ---- batches: save as a real folder, else ZIP or one by one
+const safeName = (n) => (n || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[ .]+|[ .]+$/g, '').slice(0, 120) || 'YouDown';
+function batchFiles(b) {
+  const out = [];
+  (b.job_ids || []).forEach((id) => {
+    const j = S.jobs.get(id);
+    if (j && j.outputs) j.outputs.forEach((o) => out.push({ j, o }));
+  });
+  return out;
+}
+
+function deliverBatch(b) {
+  if (!b || b.total < 2 || !b.finished || !b.files || !(b.destinations || []).includes('device')) return;
+  if (b.device_id !== S.deviceId || delivered.has('b:' + b.id)) return;
+  delivered.add('b:' + b.id);
+  localStorage.setItem('yd-delivered', JSON.stringify(Array.from(delivered).slice(-500)));
+  const m = modal(`<div class="modal-head"><div class="logo-mark">${I('folder')}</div><h3>“${esc(b.name)}” is ready</h3>
+    <button class="btn icon ghost" data-close>${I('x')}</button></div>
+    <div class="modal-body"><p class="muted" style="margin-top:0">${b.files} files${b.failed ? ` · ${b.failed} failed` : ''}. Save them as a folder on this device?</p>
+    <div class="row wrap" style="justify-content:flex-end">
+      <button class="btn" data-close>Later</button>
+      <button class="btn primary" data-folder>${I('folder', 'sm')} Save as folder</button></div></div>`, { narrow: true });
+  $('[data-folder]', m.el).onclick = () => { m.close(); saveBatch(b.id); };
+}
+
+// remembered parent folder (desktop Chrome/Edge), kept in IndexedDB
+function idb(op, val) {
+  return new Promise((resolve) => {
+    try {
+      const r = indexedDB.open('youdown', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => {
+        const tx = r.result.transaction('kv', op === 'get' ? 'readonly' : 'readwrite');
+        const st = tx.objectStore('kv');
+        const q = op === 'get' ? st.get('dir') : st.put(val, 'dir');
+        q.onsuccess = () => resolve(q.result);
+        q.onerror = () => resolve(null);
+      };
+      r.onerror = () => resolve(null);
+    } catch (_) { resolve(null); }
+  });
+}
+
+async function pickParentDir(forceNew) {
+  let dir = forceNew ? null : await idb('get');
+  if (dir) {
+    try {
+      let p = await dir.queryPermission({ mode: 'readwrite' });
+      if (p !== 'granted') p = await dir.requestPermission({ mode: 'readwrite' });
+      if (p === 'granted') return dir;
+    } catch (_) { /* pick again */ }
+  }
+  dir = await window.showDirectoryPicker({ id: 'youdown', mode: 'readwrite', startIn: 'downloads' });
+  await idb('put', dir);
+  return dir;
+}
+
+async function saveBatch(id, how) {
+  const b = S.batches.get(id);
+  if (!b) return;
+  const files = batchFiles(b);
+  if (!files.length) { toast('These files are no longer on the PC', 'err'); return; }
+  if (!how && window.showDirectoryPicker) {
+    try {
+      const parent = await pickParentDir();
+      const root = await parent.getDirectoryHandle(safeName(b.name), { create: true });
+      let n = 0;
+      for (const { j, o } of files) {
+        toast(`Saving “${esc(b.name)}” folder… <b>${n + 1}/${files.length}</b>`, 'info', { id: 'fold-' + id, sticky: true, icon: 'folder' });
+        let dir = root;
+        if (j.playlist && safeName(j.playlist) !== safeName(b.name)) dir = await root.getDirectoryHandle(safeName(j.playlist), { create: true });
+        const fh = await dir.getFileHandle(o.name, { create: true });
+        const res = await fetch(`/api/jobs/${j.id}/file/${o.index}`);
+        if (!res.ok) throw new Error('download failed (' + res.status + ')');
+        await res.body.pipeTo(await fh.createWritable());
+        n++;
+      }
+      toast(`Saved the folder <b>${esc(b.name)}</b> (${n} files)`, 'ok', { id: 'fold-' + id, icon: 'folder', duration: 6000 });
+      return;
+    } catch (e) {
+      $('#toast-fold-' + id)?.remove();
+      if (e.name === 'AbortError') { /* cancelled the picker: fall through to the choice */ } else console.warn(e);
+    }
+  }
+  if (!how) {
+    const m = modal(`<div class="modal-head"><h3>How should “${esc(b.name)}” be saved?</h3><button class="btn icon ghost" data-close>${I('x')}</button></div>
+      <div class="modal-body"><p class="muted" style="margin-top:0">${window.showDirectoryPicker ? 'The folder could not be saved.' : 'This browser can\'t create folders.'} Choose instead:</p>
+      <div class="action-grid" style="grid-template-columns:1fr 1fr">
+        <button class="btn" data-how="zip">${I('inbox')}One ZIP file<span class="tiny dim">${esc(safeName(b.name))}.zip</span></button>
+        <button class="btn" data-how="files">${I('download')}One by one<span class="tiny dim">${files.length} files in Downloads</span></button>
+      </div></div>`, { narrow: true });
+    m.el.addEventListener('click', (e) => { const x = e.target.closest('[data-how]'); if (x) { m.close(); saveBatch(id, x.dataset.how); } });
+    return;
+  }
+  if (how === 'zip') { saveFile(`/api/batches/${id}/zip`); return; }
+  files.forEach(({ j, o }, n) => setTimeout(() => {
+    const a = document.createElement('a');
+    const nm = `${safeName(b.name)} - ${o.name}`;
+    a.href = `/api/jobs/${j.id}/file/${o.index}?name=${encodeURIComponent(nm)}`;
+    a.download = nm;
+    document.body.appendChild(a); a.click(); a.remove();
+  }, n * 900));
+  toast(`Downloading ${files.length} files — allow "multiple downloads" if the browser asks`, 'info', { icon: 'download', duration: 7000 });
+}
+
+function batchCard(b) {
+  const files = batchFiles(b).length;
+  const pct = b.total ? Math.round(((b.done + b.failed) / b.total) * 100) : 0;
+  const drive = b.drive || {};
+  return `<div class="job batch" id="batch-${b.id}">
+    <div class="thumb" style="display:grid;place-items:center;background:var(--grad);color:#fff">${I('folder', 'lg')}</div>
+    <div style="min-width:0">
+      <div class="row" style="gap:8px"><span class="mode-tag">${I('layers', 'sm')} ${b.total} items</span><div class="title">${esc(b.name)}</div></div>
+      <div class="stage"><span>${b.finished ? `<span class="status-done">✓ ${b.done} done</span>` : `${b.done + b.failed} of ${b.total} finished`}</span>
+        ${b.failed ? `<span class="status-error">${b.failed} failed</span>` : ''}
+        ${drive.link ? `<span>${I('cloud', 'sm')} Drive folder ready</span>` : drive.error ? `<span class="status-error">Drive: ${esc(drive.error)}</span>` : ''}</div>
+      ${b.finished ? '' : `<div class="progress"><i style="width:${pct}%"></i></div>`}
+    </div>
+    <div class="acts row wrap" style="gap:6px;justify-content:flex-end">
+      ${files ? `<button class="btn sm primary" data-act="batch-folder" data-id="${b.id}">${I('folder', 'sm')} Save folder</button>
+        <button class="btn sm" data-act="batch-zip" data-id="${b.id}" title="Download everything as one ZIP">ZIP</button>
+        <button class="btn sm" data-act="batch-files" data-id="${b.id}" title="Download the files one by one">${I('download', 'sm')}</button>` : ''}
+      ${drive.link ? `<a class="btn sm" href="${esc(drive.link)}" target="_blank" rel="noopener">${I('external', 'sm')} Drive</a>
+        <button class="btn sm ghost" data-act="copy" data-v="${esc(drive.link)}" title="Copy the share link">${I('copy', 'sm')}</button>` : ''}
+    </div></div>`;
 }
 
 function activeCount() {
@@ -466,7 +609,7 @@ function bindLogin() {
 
 // ------------------------------------------------------------------ download page
 const OPT_KEYS = ['mode', 'quality', 'container', 'codec', 'include_audio', 'subs_on', 'subs', 'thumb_embed', 'thumb_save',
-  'thumb_format', 'metadata', 'audio_format', 'audio_quality', 'destination'];
+  'thumb_format', 'metadata', 'audio_format', 'audio_quality', 'destinations'];
 function savedOpts() {
   try { return JSON.parse(localStorage.getItem('yd-opts') || '{}'); } catch (_) { return {}; }
 }
@@ -481,12 +624,14 @@ function defaultOpts() {
   const saved = savedOpts();
   OPT_KEYS.forEach((k) => { if (saved[k] !== undefined && saved[k] !== null) base[k] = saved[k]; });
   base.subs = Object.assign(baseOpts().subs, saved.subs || {});
+  if (!saved.destinations && saved.destination) base.destinations = [saved.destination];
+  if (!Array.isArray(base.destinations) || !base.destinations.length) base.destinations = ['device'];
   return base;
 }
 function baseOpts() {
   const s = S.settings || {};
   return {
-    destination: s.save_to || 'device',
+    destinations: [s.save_to || 'device'],
     mode: s.default_mode || 'video',
     quality: s.default_quality || '1080',
     format_id: null,
@@ -746,18 +891,29 @@ function optionsHTML(a) {
       <p class="small muted">Saves the video's thumbnail in the highest resolution available.</p>`;
   return `<div class="seg" role="tablist">${modes.map(([m, l]) => `<button type="button" class="${o.mode === m ? 'on' : ''}" data-act="mode" data-v="${m}">${I(MODE_ICON[m], 'sm')}${l}</button>`).join('')}</div>
     <div style="margin-top:6px">${body}</div>
-    <div class="section-title">Save to</div>
-    <div class="seg dest">
-      <button type="button" class="${o.destination !== 'library' ? 'on' : ''}" data-act="set" data-k="destination" data-v="device">${I(S.local ? 'monitor' : 'phone', 'sm')}This device</button>
-      <button type="button" class="${o.destination === 'library' ? 'on' : ''}" data-act="set" data-k="destination" data-v="library">${I('grid', 'sm')}Library on the PC</button>
-    </div>
-    <p class="tiny dim" style="margin:8px 0 0">${o.destination === 'library'
-      ? 'Kept in YouDown\'s library on the PC — play, share or send it later.'
-      : (S.local ? 'Saved straight to your browser\'s Downloads folder. Not added to the library.' : 'Saved straight to this phone/computer when ready. Not kept on the PC.')}</p>
+    <div class="section-title">Save to <span style="text-transform:none;letter-spacing:0;font-weight:500">— pick one or more</span></div>
+    ${destChips(o)}
+    <p class="tiny dim" style="margin:8px 0 0">${destText(o, isPl)}</p>
     <div class="dl-bar ${isPl ? 'sticky-dl' : ''}">
       <div class="sum"><b>${esc(summary(a))}</b>${esc(sizeHint(a))}</div>
       <button class="btn primary lg" data-act="download" ${isPl && !S.plSel.size ? 'disabled' : ''}>${I('download')} ${isPl ? `Download ${S.plSel.size}` : 'Download'}</button>
     </div>`;
+}
+
+function destChips(o) {
+  const g = (S.status && S.status.gdrive) || {};
+  const d = [['device', S.local ? 'monitor' : 'phone', 'This device'], ['library', 'grid', 'Library on the PC'],
+    ['drive', 'cloud', 'Google Drive' + (g.connected ? '' : ' (connect first)')]];
+  return `<div class="chips">${d.map(([v, ic, label]) => `<button type="button" class="chip ${o.destinations.includes(v) ? 'on' : ''}" data-act="dest" data-v="${v}">
+    <span class="check ${o.destinations.includes(v) ? 'on' : ''}" style="width:18px;height:18px;border-radius:6px">${I('check')}</span>${I(ic, 'sm')}${label}</button>`).join('')}</div>`;
+}
+
+function destText(o, isPl) {
+  const t = [];
+  if (o.destinations.includes('device')) t.push(isPl ? 'downloads to this device as a folder when everything is ready' : (S.local ? 'goes to your browser\'s Downloads folder' : 'goes straight to this device'));
+  if (o.destinations.includes('library')) t.push('kept in the library on the PC');
+  if (o.destinations.includes('drive')) t.push('uploaded to a public Google Drive folder (you get the link)');
+  return t.length ? t.join(' · ').replace(/^./, (c) => c.toUpperCase()) + '.' : 'Pick at least one place.';
 }
 
 function chips(model, items, current, cls = '') {
@@ -931,8 +1087,9 @@ async function startDownload() {
     } : null,
     thumbnail_opts: { embed: o.thumb_embed, save: o.thumb_save || o.mode === 'thumbnail', format: o.thumb_format },
     metadata: o.metadata,
-    destination: o.destination === 'library' ? 'library' : 'device',
+    destinations: o.destinations,
   };
+  if (!o.destinations.length) { toast('Pick where to save (This device, Library or Google Drive)', 'err'); return; }
   let items, playlistTitle = '';
   if (a.type === 'playlist') {
     items = a.entries.filter((e) => S.plSel.has(e.index)).map((e) => (a.bulk
@@ -947,7 +1104,8 @@ async function startDownload() {
     const res = await api('/api/download', { body: { items, options, playlist_title: playlistTitle, device_id: S.deviceId } });
     res.jobs.forEach((j) => S.jobs.set(j.id, j));
     updateBadges();
-    toast(`<b>${items.length > 1 ? items.length + ' downloads' : 'Download'} started</b>${options.destination === 'device' ? '<div class="small muted">Saves to this device when ready — keep this page open</div>' : ''}`, 'ok', {
+    if (res.batch) S.batches.set(res.batch.id, res.batch);
+    toast(`<b>${items.length > 1 ? items.length + ' downloads' : 'Download'} started</b>${o.destinations.includes('device') ? '<div class="small muted">Saves to this device when ready — keep this page open</div>' : ''}`, 'ok', {
       icon: 'download', action: 'View queue', onAction: () => { location.hash = '#/queue'; },
     });
   } catch (e) { toast(e.message, 'err'); }
@@ -963,6 +1121,9 @@ function pageQueue() {
     ${active.length ? `<button class="btn sm" data-act="cancel-all">${I('x', 'sm')} Cancel all</button>` : ''}
     ${done.length ? `<button class="btn sm" data-act="clear-done">${I('trash', 'sm')} Clear finished</button>` : ''}</div>
     ${jobs.length ? `
+      ${Array.from(S.batches.values()).filter((b) => b.total > 1 || (b.drive && (b.drive.link || b.drive.error))).length ? `<div class="section-title">Folders</div>
+        ${Array.from(S.batches.values()).filter((b) => b.total > 1 || (b.drive && (b.drive.link || b.drive.error))).sort((a, b) => b.created - a.created).map(batchCard).join('')}
+        <div style="height:16px"></div>` : ''}
       ${active.length ? `<div class="section-title">Active</div>${active.map(jobCard).join('')}` : ''}
       ${done.length ? `<div class="section-title" style="margin-top:26px">Finished</div>${done.map(jobCard).join('')}` : ''}`
     : emptyState('layers', 'Your queue is empty', 'Paste a link on the Download page to get started.', '<a class="btn primary" href="#/download">' + I('download') + ' Download something</a>')}`;
@@ -977,7 +1138,11 @@ function jobCard(j) {
   if (st === 'running' && j.speed) info.push(fmtBytes(j.speed) + '/s');
   if (st === 'running' && j.eta != null) info.push(fmtEta(j.eta));
   if (st === 'running' && j.parts > 1) info.push(`part ${j.part}/${j.parts}`);
-  const stageTxt = st === 'queued' ? 'Waiting…' : st === 'done' ? `<span class="status-done">✓ ${j.destination === 'device' ? (j.outputs && j.outputs.length ? (j.device_id === S.deviceId ? 'Ready — saved to this device' : 'Ready for another device') : esc(j.stage || 'Done')) : 'In your library'}</span>`
+  const where = [];
+  if (j.outputs && j.outputs.length) where.push(j.device_id === S.deviceId ? 'ready for this device' : 'ready for another device');
+  if (j.library_id) where.push('in your library');
+  if (j.drive && j.drive.status === 'done') where.push('on Google Drive');
+  const stageTxt = st === 'queued' ? 'Waiting…' : st === 'done' ? `<span class="status-done">✓ ${where.length ? where.join(' · ').replace(/^./, (c) => c.toUpperCase()) : 'Done'}</span>`
     : st === 'error' ? '<span class="status-error">Failed</span>' : st === 'cancelled' ? 'Cancelled' : esc(j.stage || 'Starting');
   return `<div class="job" id="job-${j.id}">
     ${thumbHTML(j.thumbnail, null)}
@@ -986,13 +1151,15 @@ function jobCard(j) {
       <div class="stage"><span>${stageTxt}</span>${info.map((x) => `<span>${x}</span>`).join('')}${j.playlist ? `<span class="dim">${I('list', 'sm')} ${esc(j.playlist)}</span>` : ''}</div>
       ${['done', 'error', 'cancelled'].includes(st) ? '' : `<div class="progress ${indet ? 'indet' : ''} ${st === 'queued' ? 'idle' : ''}"><i style="width:${pct}%"></i></div>`}
       ${st === 'error' ? `<div class="err">${esc(j.error)}</div>` : ''}
+      ${(j.warnings || []).map((w) => `<div class="err" style="color:var(--warn)">⚠ ${esc(w)}</div>`).join('')}
+      ${j.drive && j.drive.status === 'done' && j.drive.folder ? `<div class="tiny" style="margin-top:4px">${I('cloud', 'sm')} <a href="${esc(j.drive.folder)}" target="_blank" rel="noopener">In Google Drive</a></div>` : ''}
     </div>
     <div class="acts row" style="gap:6px">
       ${st === 'running' || st === 'processing' || st === 'queued' ? `<span class="small mono" style="min-width:46px;text-align:right">${indet ? '' : Math.floor(pct) + '%'}</span><button class="btn icon sm" data-act="job-cancel" data-id="${j.id}" title="Cancel">${I('x', 'sm')}</button>` : ''}
       ${st === 'done' && j.library_id ? `<button class="btn sm primary" data-act="open-item" data-id="${j.library_id}">${I('play', 'sm')} Open</button>` : ''}
-      ${st === 'done' && j.destination === 'device' && j.outputs && j.outputs.length ? `
+      ${st === 'done' && j.outputs && j.outputs.length ? `
         ${j.outputs.map((o) => `<a class="btn sm ${o.index === 0 ? 'primary' : ''}" href="/api/jobs/${j.id}/file/${o.index}" download title="${esc(o.name)}">${I(o.index === 0 ? 'download' : KIND_ICON[o.kind] || 'download', 'sm')} ${o.index === 0 ? 'Save' : esc(o.name.split('.').pop().toUpperCase())}</a>`).join('')}
-        <button class="btn sm" data-act="job-keep" data-id="${j.id}" title="Also keep it in the library on the PC">${I('grid', 'sm')} Keep</button>` : ''}
+        ${j.library_id ? '' : `<button class="btn sm" data-act="job-keep" data-id="${j.id}" title="Also keep it in the library on the PC">${I('grid', 'sm')} Keep</button>`}` : ''}
       ${st === 'error' || st === 'cancelled' ? `<button class="btn sm" data-act="job-retry" data-id="${j.id}">${I('refresh', 'sm')} Retry</button>` : ''}
       ${['done', 'error', 'cancelled'].includes(st) ? `<button class="btn icon sm ghost" data-act="job-remove" data-id="${j.id}" title="Remove from list">${I('x', 'sm')}</button>` : ''}
     </div></div>`;
@@ -1189,7 +1356,7 @@ function pageDevices() {
           ${S.local ? `<label class="switch"><input type="checkbox" data-act="tunnel" ${t.status === 'on' || t.status === 'starting' ? 'checked' : ''}><span class="track"></span></label>` : ''}</div>
         ${t.status === 'on' ? `<div class="qr-box">${qrImg(t.url)}
             <div class="stack" style="flex:1;min-width:0;gap:10px">
-              <div class="small muted">Your private internet address:</div>
+              <div class="small muted">Your private internet address${t.provider ? ` (via ${esc(t.provider)})` : ''}:</div>
               <div class="addr"><span>${esc(t.url)}</span><button class="btn icon sm ghost" data-act="copy" data-v="${esc(t.url)}">${I('copy', 'sm')}</button></div>
               ${pin ? `<div><div class="tiny dim">PIN</div><div class="pin-show">${esc(pin)}</div></div>` : ''}
               ${t.note ? `<div class="tiny" style="color:var(--warn)">${esc(t.note)}</div>` : ''}
@@ -1359,6 +1526,8 @@ function pageSettings() {
       <div style="margin-top:8px">
         ${ssw('require_pin_lan', 'Require PIN on my Wi-Fi', 'Internet access always requires the PIN', L)}
         ${ssw('auto_tunnel', 'Go online automatically', 'Turn on access from anywhere when YouDown starts', L)}
+        <label class="field" style="margin:10px 0">Internet access provider
+          <select class="input" data-setting="tunnel_provider" ${L ? 'disabled' : ''}>${[['auto', 'Automatic (Cloudflare, then localhost.run)'], ['cloudflare', 'Cloudflare only'], ['localhostrun', 'localhost.run only']].map(([v, l]) => `<option value="${v}" ${(s.tunnel_provider || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         ${ssw('open_browser', 'Open the browser on start', '', L)}
       </div>
       <p class="tiny dim">Changing the PIN signs out all other devices. Port changes apply after a restart.</p>
@@ -1411,6 +1580,20 @@ const ACT = {
     }
   },
   mode(el) { S.opts.mode = el.dataset.v; rerenderOpts(); },
+  dest(el) {
+    const v = el.dataset.v;
+    const d = S.opts.destinations;
+    if (v === 'drive' && !d.includes('drive') && !(S.status.gdrive || {}).connected) {
+      toast('Connect Google Drive first', 'err', { icon: 'cloud', action: 'Settings', onAction: () => { location.hash = '#/settings'; setTimeout(() => $('#gdrive-card')?.scrollIntoView({ behavior: 'smooth' }), 150); } });
+      return;
+    }
+    const i = d.indexOf(v);
+    if (i >= 0) { if (d.length > 1) d.splice(i, 1); } else d.push(v);
+    rerenderOpts();
+  },
+  'batch-folder'(el) { saveBatch(el.dataset.id); },
+  'batch-zip'(el) { saveBatch(el.dataset.id, 'zip'); },
+  'batch-files'(el) { saveBatch(el.dataset.id, 'files'); },
   'bulk-mode'(el) { S.bulk = el.dataset.v === '1'; localStorage.setItem('yd-bulk', S.bulk ? '1' : ''); renderPage(true); (S.bulk ? $('#bulk') : $('#url'))?.focus(); },
   async 'paste-bulk'() {
     try {

@@ -14,7 +14,9 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), which YouDown **keeps up to
 | 💬 **Subtitles only / thumbnail only** | Grab just the subtitles (SRT, VTT, ASS) or just the thumbnail (JPG, PNG, WEBP). |
 | 📃 **Playlists & search** | Load a playlist, select all or some videos, download them with one setting. Type words instead of a link to search. |
 | 📚 **Bulk** | Paste many links, playlists and song names at once (mixed, one per line) — everything is merged into one list to download. |
-| 📲 **Save to this device (default)** | Downloads go straight to the phone/PC that asked, without filling the PC's library. Switch to *Library on the PC* to keep them there, or press *Keep* later. |
+| 📲 **Save anywhere — or several places at once** | *This device* (default: straight to the phone/PC that asked), *Library on the PC*, and/or *Google Drive*. |
+| 📁 **Folders** | Playlists and bulk downloads arrive as a real folder named after the playlist (or the date) on desktop Chrome/Edge; where a browser can't create folders you choose one ZIP or the files one by one. |
+| ☁️ **Google Drive folders** | Each batch goes into its own public Drive folder (playlist name or date + device) and you get a share link to pass on. |
 | 🔄 **Auto-updating engine** | yt-dlp and its YouTube helper are checked every few hours and hot-swapped while the app runs — no reinstall. The app itself notifies you about new releases and updates in one click on Windows. |
 | 🧰 **Zero setup** | FFmpeg, Deno (needed for YouTube) and Cloudflare Tunnel are downloaded automatically when needed. |
 | 📱 **Phone & other PCs** | Built-in server. Scan the QR code on the *Devices* page with your phone. PIN protected. Installable as an app (PWA). |
@@ -37,7 +39,7 @@ Start it — the browser opens automatically and a tray icon appears (right-clic
 2. Scan the QR code with the phone (same Wi-Fi) and enter the PIN.
 3. Optional: *Add to Home Screen* to get an app icon.
 
-Not on the same network? Turn on **From anywhere** on the Devices page and use that address (also shown as a QR code). The address changes each time it is turned on.
+Not on the same network? Turn on **From anywhere** on the Devices page and use that address (also shown as a QR code). The address changes each time it is turned on. YouDown tries a Cloudflare tunnel first and falls back to localhost.run (using the ssh client built into Windows 10/11); the address is only shown once public DNS knows it, so phones don't cache a "site can't be reached".
 
 ## Google Drive (optional, one-time setup)
 
