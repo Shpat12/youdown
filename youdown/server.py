@@ -421,11 +421,42 @@ async def gdrive_status():
 
 
 @app.post("/api/gdrive/connect")
-async def gdrive_connect():
+async def gdrive_connect(request: Request):
+    """On the PC: browser sign-in (works with 'Desktop app' keys). Elsewhere: device code."""
     try:
+        if auth.is_local(request):
+            return await threaded(gdrive.start_browser_login, PORT["value"])
         return await threaded(gdrive.start_connect)
     except Exception as e:
         raise HTTPException(400, str(e))
+
+
+@app.get("/api/gdrive/callback")
+async def gdrive_callback(state: str = "", code: str = "", error: str = ""):
+    err = await threaded(gdrive.finish_browser_login, state, code, error)
+    ok = not err
+    color = "#22c55e" if ok else "#ef4444"
+    title = "Google Drive connected" if ok else "Could not connect Google Drive"
+    text = "You can close this tab and go back to YouDown." if ok else err
+    import html
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YouDown</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0a14;color:#f4f3fb;
+font-family:Segoe UI,system-ui,sans-serif}}.c{{text-align:center;padding:40px;border-radius:22px;background:#16142a;max-width:420px}}
+.d{{width:64px;height:64px;border-radius:50%;margin:0 auto 18px;background:{color};display:grid;place-items:center;font-size:32px}}
+a{{color:#c4b5fd}}</style></head><body><div class="c"><div class="d">{'&#10003;' if ok else '!'}</div><h2>{title}</h2>
+<p>{html.escape(text)}</p><p><a href="/#/settings">Back to YouDown</a></p></div>
+<script>setTimeout(function(){{if(window.opener){{window.close()}}}},{1500 if ok else 60000})</script></body></html>"""
+    return Response(page, media_type="text/html")
+
+
+@app.post("/api/gdrive/import")
+async def gdrive_import(request: Request):
+    local_only(request)
+    data = await body(request)
+    try:
+        return await threaded(gdrive.import_client_json, data.get("json", ""))
+    except Exception as e:
+        raise HTTPException(400, f"Not a valid Google client file: {e}")
 
 
 @app.post("/api/gdrive/disconnect")

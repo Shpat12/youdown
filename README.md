@@ -25,7 +25,6 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), which YouDown **keeps up to
 Download from the [Releases](https://github.com/shpat12/youdown/releases) page:
 
 - **Windows:** `YouDown-Setup.exe` (installer, no admin needed) or `YouDown.exe` (portable)
-- **macOS:** `YouDown-macOS.zip`
 - **Linux:** `YouDown-Linux`
 
 Start it — the browser opens automatically and a tray icon appears (right-click it to open the UI, show the phone address, or quit). Windows may ask whether YouDown may use the network: allow it on private networks so your phone can connect.
@@ -44,8 +43,10 @@ Uploading uses your own free Google API key, so files go straight into *your* Dr
 
 1. In [Google Cloud Console](https://console.cloud.google.com/apis/library/drive.googleapis.com) create a project and enable the **Google Drive API**.
 2. *APIs & Services → OAuth consent screen*: choose **External**, enter an app name, add your Gmail as a **test user**.
-3. *Credentials → Create credentials → OAuth client ID*, type **TVs and Limited Input devices**.
-4. Paste the Client ID and secret in YouDown **Settings → Google Drive** and press **Connect**. Open the shown address on any device and type the code.
+3. *Credentials → Create credentials → OAuth client ID*, type **Desktop app**, and download the JSON file.
+4. In YouDown **Settings → Google Drive** press **Import JSON file**, then **Connect** on the PC. A Google tab opens; approve and you're done.
+
+(If you'd rather connect from a phone, create a **TVs and Limited Input devices** client instead: YouDown then shows a code to enter at google.com/device.)
 
 YouDown only asks for access to files it creates (`drive.file` scope). On a phone you can also just use **Share** and pick the Drive app.
 
@@ -71,7 +72,7 @@ python scripts/build.py
 ```
 
 The output is in `dist/`. The Windows installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php): `iscc installer\youdown.iss`.
-Every push builds Windows, macOS and Linux versions with GitHub Actions; pushing a tag like `v1.0.1` publishes a release (which the installed apps then offer as an update).
+Every push builds Windows and Linux versions with GitHub Actions; pushing a tag like `v1.0.1` publishes a release (which the installed apps then offer as an update).
 
 ### How auto-updating works
 

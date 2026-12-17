@@ -6,8 +6,11 @@ app is used from a phone. Needs a free OAuth client of type
 "TVs and Limited Input devices" (see README) - its ID/secret go in Settings.
 Only the 'drive.file' scope is requested: the app can only see files it created.
 """
+import base64
+import hashlib
 import json
 import logging
+import secrets
 import threading
 import time
 import urllib.parse
@@ -55,10 +58,80 @@ def status() -> dict:
             "connected": bool(tok.get("refresh_token")), "email": tok.get("email", ""), "flow": dict(flow)}
 
 
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+_pending: dict = {}   # state -> {verifier, redirect}
+
+
+def import_client_json(text: str) -> dict:
+    """Accept the client_secret_*.json file downloaded from Google Cloud Console."""
+    data = json.loads(text)
+    block = data.get("installed") or data.get("web") or data
+    cid, secret = block.get("client_id"), block.get("client_secret")
+    if not cid or not secret:
+        raise RuntimeError("That file has no client_id / client_secret")
+    settings.update({"gdrive_client_id": cid, "gdrive_client_secret": secret})
+    events.publish("gdrive", status())
+    return status()
+
+
+def start_browser_login(port: int) -> dict:
+    """Desktop-app clients: sign in in a browser tab on this PC (loopback redirect + PKCE)."""
+    cid, _ = _creds()
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(24)
+    redirect = f"http://localhost:{port}/api/gdrive/callback"
+    _pending.clear()
+    _pending[state] = {"verifier": verifier, "redirect": redirect}
+    url = AUTH_URL + "?" + urllib.parse.urlencode({
+        "client_id": cid, "redirect_uri": redirect, "response_type": "code", "scope": SCOPE,
+        "access_type": "offline", "prompt": "consent", "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+    flow.update(status="browser", user_code="", verification_url="", error="")
+    events.publish("gdrive", status())
+    return {"auth_url": url, **status()}
+
+
+def finish_browser_login(state: str, code: str, error: str = "") -> str:
+    """Handle Google's redirect. Returns '' on success or an error message."""
+    p = _pending.pop(state, None)
+    if error:
+        msg = "Google sign-in was cancelled" if error == "access_denied" else f"Google returned: {error}"
+    elif not p:
+        msg = "This sign-in link expired. Press Connect again."
+    else:
+        cid, secret = _creds()
+        tok = _post_form(TOKEN_URL, {"client_id": cid, "client_secret": secret, "code": code,
+                                     "code_verifier": p["verifier"], "redirect_uri": p["redirect"],
+                                     "grant_type": "authorization_code"})
+        if "access_token" in tok:
+            _save_token(tok)
+            flow.update(status="idle", error="")
+            events.publish("gdrive", status())
+            return ""
+        msg = tok.get("error_description") or tok.get("error") or "Token exchange failed"
+    flow.update(status="error", error=msg)
+    events.publish("gdrive", status())
+    return msg
+
+
+def _save_token(tok: dict):
+    tok["expires_at"] = time.time() + int(tok.get("expires_in", 3600)) - 60
+    try:
+        about = _api_json("GET", f"{API}/about?fields=user", token=tok["access_token"])
+        tok["email"] = about.get("user", {}).get("emailAddress", "")
+    except Exception:
+        pass
+    settings.update({"gdrive_token": tok})
+
+
 def start_connect() -> dict:
+    """TV / limited-input clients: code shown here, approved on any device."""
     cid, secret = _creds()
     res = _post_form(DEVICE_URL, {"client_id": cid, "scope": SCOPE})
     if "device_code" not in res:
+        if res.get("error") in ("invalid_client", "unauthorized_client"):
+            raise RuntimeError("Your Google key is a 'Desktop app' key: connect once from the PC running YouDown.")
         raise RuntimeError(res.get("error_description") or res.get("error") or "Google refused the request")
     flow.update(status="pending", user_code=res["user_code"],
                 verification_url=res.get("verification_url") or res.get("verification_uri"), error="")
@@ -83,13 +156,7 @@ def _poll(cid, secret, res):
         if err:
             flow.update(status="error", error=tok.get("error_description") or err)
             break
-        tok["expires_at"] = time.time() + int(tok.get("expires_in", 3600)) - 60
-        try:
-            about = _api_json("GET", f"{API}/about?fields=user", token=tok["access_token"])
-            tok["email"] = about.get("user", {}).get("emailAddress", "")
-        except Exception:
-            pass
-        settings.update({"gdrive_token": tok})
+        _save_token(tok)
         flow.update(status="idle", user_code="", verification_url="")
         break
     else:

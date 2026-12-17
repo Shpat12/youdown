@@ -17,8 +17,6 @@ jobs:
         include:
           - os: windows-latest
             artifact: YouDown-Windows
-          - os: macos-latest
-            artifact: YouDown-macOS
           - os: ubuntu-22.04
             artifact: YouDown-Linux
     runs-on: ${{ matrix.os }}
@@ -66,11 +64,6 @@ jobs:
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
           & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" installer\youdown.iss
           Copy-Item installer\Output\YouDown-Setup.exe dist\
-
-      - name: Package macOS app
-        if: runner.os == 'macOS'
-        run: |
-          cd dist && rm -rf YouDown && ditto -c -k --keepParent YouDown.app YouDown-macOS.zip && rm -rf YouDown.app
 
       - name: Name Linux binary
         if: runner.os == 'Linux'

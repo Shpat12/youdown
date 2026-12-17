@@ -479,20 +479,35 @@ def run_job(job: Job):
         job.status = "running"
         job.stage = "Fetching info"
         job.publish(force=True)
-        with yt.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(job.url, download=False)
-            if info.get("_type") == "playlist" and info.get("entries"):
-                info = next(e for e in info["entries"] if e)
-            job.title = info.get("title") or job.title
-            job.thumbnail = job.thumbnail or info.get("thumbnail") or ""
-            if job.mode in ("video", "audio"):
-                job.parts = max(1, len(info.get("requested_formats") or [None]))
-            job.publish(force=True)
-            base = str(Path(ydl.prepare_filename(info)).with_suffix(""))
-            before = _snapshot(base)
-            result = ydl.process_ie_result(ydl.sanitize_info(info), download=True)
-            if result:
-                base = str(Path(ydl.prepare_filename(result)).with_suffix(""))
+        for attempt in range(2):
+            try:
+                with yt.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(job.url, download=False)
+                    if info.get("_type") == "playlist" and info.get("entries"):
+                        info = next(e for e in info["entries"] if e)
+                    job.title = info.get("title") or job.title
+                    job.thumbnail = job.thumbnail or info.get("thumbnail") or ""
+                    if job.mode in ("video", "audio"):
+                        job.parts = max(1, len(info.get("requested_formats") or [None]))
+                    job.publish(force=True)
+                    base = str(Path(ydl.prepare_filename(info)).with_suffix(""))
+                    before = _snapshot(base)
+                    result = ydl.process_ie_result(ydl.sanitize_info(info), download=True)
+                    if result:
+                        base = str(Path(ydl.prepare_filename(result)).with_suffix(""))
+                break
+            except Cancelled:
+                raise
+            except Exception as e:
+                # YouTube links sometimes expire / get a 403: fetch fresh links once and retry
+                if attempt == 0 and not job.cancel_flag and "403" in str(e):
+                    log.info("Got 403, retrying %s with fresh links", job.url)
+                    job._finished_parts = 0
+                    job.stage = "Retrying"
+                    job.publish(force=True)
+                    time.sleep(2)
+                    continue
+                raise
         files = _collect(base, before)
         if job.mode == "video":
             wanted = ("video",)

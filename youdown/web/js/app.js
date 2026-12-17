@@ -1205,21 +1205,28 @@ function pageSettings() {
         <div class="field-grid"><label class="field">Drive folder<input class="input" data-setting="gdrive_folder" value="${esc(s.gdrive_folder)}"></label></div>
         ${ssw('gdrive_share_link', 'Create a share link', 'Anyone with the link can view uploaded files')}
         <button class="btn danger sm" data-act="gdrive-disconnect">${I('logout', 'sm')} Disconnect</button>`
+      : g.flow && g.flow.status === 'browser' ? `
+        <p class="muted small">Finish signing in to Google in the tab that just opened, then come back here.</p>
+        <div class="row small muted" style="margin:12px 0"><span class="loader" style="width:14px;height:14px"></span> Waiting for Google…</div>
+        <div class="row wrap">${S.gdriveAuthUrl ? `<a class="btn sm" href="${esc(S.gdriveAuthUrl)}" target="_blank" rel="noopener">${I('external', 'sm')} Open the Google page again</a>` : ''}
+        <button class="btn sm ghost" data-act="gdrive-connect">${I('refresh', 'sm')} Start over</button></div>`
       : g.flow && g.flow.status === 'pending' ? `
         <p class="muted small">On any device, open <a href="${esc(g.flow.verification_url)}" target="_blank" rel="noopener"><b>${esc(g.flow.verification_url)}</b></a>, sign in and enter this code:</p>
         <div class="code-box">${esc(g.flow.user_code)}</div>
         <div class="row small muted"><span class="loader" style="width:14px;height:14px"></span> Waiting for you to approve…</div>`
       : `
         ${g.flow && g.flow.error ? `<div class="notice" style="margin-bottom:12px">${I('alert')}<div>${esc(g.flow.error)}</div></div>` : ''}
-        ${g.configured ? `<p class="small muted">Ready to connect your Google account.</p>
+        ${g.configured ? `<p class="small muted">Ready to connect your Google account${S.local ? '' : ' — do this once on the PC running YouDown'}.</p>
           <button class="btn primary" data-act="gdrive-connect">${I('cloud', 'sm')} Connect Google Drive</button>` : ''}
         <details class="adv" ${g.configured ? '' : 'open'}><summary>${I('chevron', 'sm')} ${g.configured ? 'Change API keys' : 'One-time setup (5 minutes)'}</summary>
           <ol class="steps">
             <li>Open <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>, create a project and <b>enable the Google Drive API</b>.</li>
             <li>Go to <i>APIs &amp; Services → OAuth consent screen</i>, choose <b>External</b>, fill in the app name, and add your Gmail as a <b>test user</b>.</li>
-            <li>Go to <i>Credentials → Create credentials → OAuth client ID</i>, type <b>TVs and Limited Input devices</b>.</li>
-            <li>Paste the Client ID and Client secret below, then press Connect.</li>
+            <li>Go to <i>Credentials → Create credentials → OAuth client ID</i>, type <b>Desktop app</b>, and download the JSON file.</li>
+            <li>Press <b>Import JSON file</b> below (or paste the ID and secret), then press Connect on this PC.</li>
           </ol>
+          ${S.local ? `<div class="row" style="margin-top:12px"><button class="btn sm" data-act="gdrive-import">${I('folder', 'sm')} Import JSON file</button>
+            <input type="file" id="gdrive-file" accept=".json,application/json" class="hidden"></div>` : ''}
           <div class="field-grid" style="margin-top:12px">
             <label class="field">Client ID<input class="input" data-setting="gdrive_client_id" value="${esc(s.gdrive_client_id)}" placeholder="…apps.googleusercontent.com" ${L ? 'disabled' : ''}></label>
             <label class="field">Client secret<input class="input" type="password" data-setting="gdrive_client_secret" placeholder="${s.gdrive_client_secret_set ? '•••••••• (saved)' : 'GOCSPX-…'}" ${L ? 'disabled' : ''}></label>
@@ -1358,8 +1365,18 @@ const ACT = {
   async 'app-update'() { try { S.status.app_update = await api('/api/update/app', { method: 'POST' }); if (S.status.app_update.error) toast(S.status.app_update.error, 'err'); } catch (e) { toast(e.message, 'err'); } },
   'tool-install'(el) { api(`/api/tools/${el.dataset.v}/install`, { method: 'POST' }).then(() => toast('Downloading…', 'info')); },
   async 'gdrive-connect'() {
-    try { S.status.gdrive = await api('/api/gdrive/connect', { method: 'POST' }); renderPage(true); } catch (e) { toast(e.message, 'err'); }
+    const win = S.local ? window.open('about:blank', '_blank') : null;  // open now so popup blockers allow it
+    try {
+      const r = await api('/api/gdrive/connect', { method: 'POST' });
+      if (r.auth_url) {
+        S.gdriveAuthUrl = r.auth_url;
+        if (win) win.location = r.auth_url; else window.open(r.auth_url, '_blank');
+      } else if (win) win.close();
+      S.status.gdrive = r;
+      renderPage(true);
+    } catch (e) { if (win) win.close(); toast(e.message, 'err'); }
   },
+  'gdrive-import'() { $('#gdrive-file').click(); },
   async 'gdrive-disconnect'() { S.status.gdrive = await api('/api/gdrive/disconnect', { method: 'POST' }); renderPage(true); },
 };
 
@@ -1370,8 +1387,17 @@ document.addEventListener('click', (e) => {
   if (fn) fn(el, e);
 });
 
-document.addEventListener('change', (e) => {
+document.addEventListener('change', async (e) => {
   const el = e.target;
+  if (el.id === 'gdrive-file' && el.files[0]) {
+    try {
+      S.status.gdrive = await api('/api/gdrive/import', { body: { json: await el.files[0].text() } });
+      S.settings = await api('/api/settings');
+      toast('Google key imported — now press Connect', 'ok', { icon: 'cloud' });
+      renderPage(true);
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
   if (el.dataset.act === 'tunnel') { ACT.tunnel(el); return; }
   if (el.dataset.model) {
     const v = el.type === 'checkbox' ? el.checked : el.value;
