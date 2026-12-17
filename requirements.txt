@@ -1,0 +1,12 @@
+# web server
+fastapi>=0.110
+uvicorn>=0.29
+# QR codes, tray icon
+qrcode>=7.4
+pillow>=10.0
+pystray>=0.19; sys_platform != "linux"
+certifi
+# yt-dlp and its optional helpers (bundled so the exe can use every feature).
+# yt-dlp itself is shipped as a wheel and auto-updated at runtime (see youdown/libs.py).
+yt-dlp[default]
+curl_cffi; platform_machine != "armv7l"

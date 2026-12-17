@@ -1,0 +1,96 @@
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: YouDown-Windows
+          - os: macos-latest
+            artifact: YouDown-macOS
+          - os: ubuntu-22.04
+            artifact: YouDown-Linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build executable
+        run: python scripts/build.py
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then EXE=dist/YouDown.exe; elif [ "$RUNNER_OS" = "macOS" ]; then EXE=dist/YouDown.app/Contents/MacOS/YouDown; else EXE=dist/YouDown; fi
+          export YOUDOWN_DATA="$RUNNER_TEMP/yd-data"
+          "$EXE" --no-browser --no-tray --port 8765 &
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8765/api/ping; then break; fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:8765/api/ping
+          curl -sf http://127.0.0.1:8765/ > /dev/null
+          curl -sf http://127.0.0.1:8765/api/status | python -c "import json,sys; d=json.load(sys.stdin); print(d['libs']['installed']); assert d['libs']['installed']['yt-dlp']"
+
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "version=$(python -c 'import youdown; print(youdown.__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" installer\youdown.iss
+          Copy-Item installer\Output\YouDown-Setup.exe dist\
+
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          cd dist && rm -f YouDown && ditto -c -k --keepParent YouDown.app YouDown-macOS.zip && rm -rf YouDown.app
+
+      - name: Name Linux binary
+        if: runner.os == 'Linux'
+        run: mv dist/YouDown dist/YouDown-Linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

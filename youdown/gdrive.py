@@ -1,0 +1,205 @@
+"""Upload downloaded files to Google Drive.
+
+Uses Google's OAuth "device flow": the user opens google.com/device on any
+device (phone or PC), types a short code and approves. Works even when the
+app is used from a phone. Needs a free OAuth client of type
+"TVs and Limited Input devices" (see README) - its ID/secret go in Settings.
+Only the 'drive.file' scope is requested: the app can only see files it created.
+"""
+import json
+import logging
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+from . import events, library, net, settings
+
+log = logging.getLogger("youdown.gdrive")
+SCOPE = "https://www.googleapis.com/auth/drive.file"
+DEVICE_URL = "https://oauth2.googleapis.com/device/code"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+API = "https://www.googleapis.com/drive/v3"
+UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+CHUNK = 8 * 1024 * 1024
+
+flow = {"status": "idle", "user_code": "", "verification_url": "", "error": ""}
+uploads: dict = {}
+
+
+def _post_form(url, data: dict) -> dict:
+    body = urllib.parse.urlencode(data).encode()
+    try:
+        with net.open_url(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"},
+                          method="POST") as r:
+            return json.loads(r.read())
+    except Exception as e:
+        if hasattr(e, "read"):
+            try:
+                return json.loads(e.read())
+            except Exception:
+                pass
+        raise
+
+
+def _creds():
+    cid, secret = settings.get("gdrive_client_id"), settings.get("gdrive_client_secret")
+    if not cid or not secret:
+        raise RuntimeError("Add your Google OAuth Client ID and Secret in Settings first.")
+    return cid, secret
+
+
+def status() -> dict:
+    tok = settings.get("gdrive_token") or {}
+    return {"configured": bool(settings.get("gdrive_client_id") and settings.get("gdrive_client_secret")),
+            "connected": bool(tok.get("refresh_token")), "email": tok.get("email", ""), "flow": dict(flow)}
+
+
+def start_connect() -> dict:
+    cid, secret = _creds()
+    res = _post_form(DEVICE_URL, {"client_id": cid, "scope": SCOPE})
+    if "device_code" not in res:
+        raise RuntimeError(res.get("error_description") or res.get("error") or "Google refused the request")
+    flow.update(status="pending", user_code=res["user_code"],
+                verification_url=res.get("verification_url") or res.get("verification_uri"), error="")
+    threading.Thread(target=_poll, args=(cid, secret, res), daemon=True).start()
+    events.publish("gdrive", status())
+    return status()
+
+
+def _poll(cid, secret, res):
+    interval = int(res.get("interval", 5))
+    deadline = time.time() + int(res.get("expires_in", 1800))
+    while time.time() < deadline and flow["status"] == "pending":
+        time.sleep(interval)
+        tok = _post_form(TOKEN_URL, {"client_id": cid, "client_secret": secret, "device_code": res["device_code"],
+                                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+        err = tok.get("error")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += 5
+            continue
+        if err:
+            flow.update(status="error", error=tok.get("error_description") or err)
+            break
+        tok["expires_at"] = time.time() + int(tok.get("expires_in", 3600)) - 60
+        try:
+            about = _api_json("GET", f"{API}/about?fields=user", token=tok["access_token"])
+            tok["email"] = about.get("user", {}).get("emailAddress", "")
+        except Exception:
+            pass
+        settings.update({"gdrive_token": tok})
+        flow.update(status="idle", user_code="", verification_url="")
+        break
+    else:
+        if flow["status"] == "pending":
+            flow.update(status="error", error="The code expired. Try again.")
+    events.publish("gdrive", status())
+
+
+def disconnect():
+    settings.update({"gdrive_token": {}})
+    flow.update(status="idle", user_code="", error="")
+    events.publish("gdrive", status())
+    return status()
+
+
+def _access_token() -> str:
+    tok = dict(settings.get("gdrive_token") or {})
+    if not tok.get("refresh_token"):
+        raise RuntimeError("Google Drive is not connected")
+    if tok.get("expires_at", 0) > time.time() and tok.get("access_token"):
+        return tok["access_token"]
+    cid, secret = _creds()
+    new = _post_form(TOKEN_URL, {"client_id": cid, "client_secret": secret,
+                                 "refresh_token": tok["refresh_token"], "grant_type": "refresh_token"})
+    if "access_token" not in new:
+        raise RuntimeError(new.get("error_description") or "Google Drive login expired - reconnect in Settings")
+    tok["access_token"] = new["access_token"]
+    tok["expires_at"] = time.time() + int(new.get("expires_in", 3600)) - 60
+    settings.update({"gdrive_token": tok})
+    return tok["access_token"]
+
+
+def _api_json(method, url, body=None, token=None, headers=None):
+    h = {"Authorization": f"Bearer {token or _access_token()}"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        h["Content-Type"] = "application/json; charset=UTF-8"
+    h.update(headers or {})
+    with net.open_url(url, data=data, headers=h, method=method, timeout=60) as r:
+        raw = r.read()
+        return json.loads(raw) if raw else {}
+
+
+def _folder_id() -> str:
+    name = settings.get("gdrive_folder") or "YouDown"
+    q = urllib.parse.quote(f"name = '{name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false")
+    res = _api_json("GET", f"{API}/files?q={q}&fields=files(id)")
+    if res.get("files"):
+        return res["files"][0]["id"]
+    return _api_json("POST", f"{API}/files?fields=id",
+                     {"name": name, "mimeType": "application/vnd.google-apps.folder"})["id"]
+
+
+def upload(item_id: str, extra: int = -1) -> str:
+    item = library.get(item_id)
+    path = library.file_path(item_id, extra)
+    if not item or not path or not path.exists():
+        raise RuntimeError("File not found")
+    _access_token()  # fail fast if not connected
+    key = f"{item_id}:{extra}"
+    uploads[key] = {"item_id": item_id, "name": path.name, "progress": 0, "status": "uploading", "error": ""}
+    events.publish("gdrive_upload", uploads[key])
+    threading.Thread(target=_upload, args=(key, item_id, path, extra), daemon=True).start()
+    return key
+
+
+def _upload(key, item_id, path: Path, extra):
+    u = uploads[key]
+    try:
+        size = path.stat().st_size
+        meta = {"name": path.name, "parents": [_folder_id()]}
+        token = _access_token()
+        req_h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8",
+                 "X-Upload-Content-Type": library.mime_of(path), "X-Upload-Content-Length": str(size)}
+        with net.open_url(f"{UPLOAD}?uploadType=resumable", data=json.dumps(meta).encode(), headers=req_h,
+                          method="POST") as r:
+            session = r.headers["Location"]
+        sent = 0
+        result = None
+        with open(path, "rb") as f:
+            while sent < size or size == 0:
+                chunk = f.read(CHUNK)
+                end = sent + len(chunk) - 1
+                h = {"Content-Length": str(len(chunk)),
+                     "Content-Range": f"bytes {sent}-{end}/{size}" if size else "bytes */0"}
+                try:
+                    with net.open_url(session, data=chunk, headers=h, method="PUT", timeout=300) as r:
+                        result = json.loads(r.read() or b"{}")
+                        sent = size
+                except Exception as e:
+                    if getattr(e, "code", None) == 308:  # resume incomplete - continue
+                        sent = end + 1
+                    else:
+                        raise
+                u["progress"] = round(sent * 100 / size, 1) if size else 100
+                events.publish("gdrive_upload", u)
+                if size == 0:
+                    break
+        file_id = result["id"]
+        link = f"https://drive.google.com/file/d/{file_id}/view"
+        if settings.get("gdrive_share_link"):
+            try:
+                _api_json("POST", f"{API}/files/{file_id}/permissions", {"role": "reader", "type": "anyone"})
+            except Exception as e:
+                log.warning("Could not create share link: %s", e)
+        u.update(status="done", progress=100, link=link)
+        if extra < 0:
+            library.set_field(item_id, "gdrive", link)
+    except Exception as e:
+        log.error("Drive upload failed: %s", e)
+        u.update(status="error", error=str(e))
+    events.publish("gdrive_upload", u)
