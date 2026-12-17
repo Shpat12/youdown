@@ -13,6 +13,8 @@ Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), which YouDown **keeps up to
 | 🎵 **Music** | MP3, M4A, OPUS, FLAC, WAV or the original stream, 128–320 kbps, cover art and tags. |
 | 💬 **Subtitles only / thumbnail only** | Grab just the subtitles (SRT, VTT, ASS) or just the thumbnail (JPG, PNG, WEBP). |
 | 📃 **Playlists & search** | Load a playlist, select all or some videos, download them with one setting. Type words instead of a link to search. |
+| 📚 **Bulk** | Paste many links, playlists and song names at once (mixed, one per line) — everything is merged into one list to download. |
+| 📲 **Save to this device (default)** | Downloads go straight to the phone/PC that asked, without filling the PC's library. Switch to *Library on the PC* to keep them there, or press *Keep* later. |
 | 🔄 **Auto-updating engine** | yt-dlp and its YouTube helper are checked every few hours and hot-swapped while the app runs — no reinstall. The app itself notifies you about new releases and updates in one click on Windows. |
 | 🧰 **Zero setup** | FFmpeg, Deno (needed for YouTube) and Cloudflare Tunnel are downloaded automatically when needed. |
 | 📱 **Phone & other PCs** | Built-in server. Scan the QR code on the *Devices* page with your phone. PIN protected. Installable as an app (PWA). |

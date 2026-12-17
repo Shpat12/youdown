@@ -15,6 +15,10 @@ from .paths import DATA_DIR
 log = logging.getLogger("youdown.jobs")
 TMP_DIR = DATA_DIR / "tmp"
 TMP_DIR.mkdir(exist_ok=True)
+# "save to this device" downloads wait here until the device has fetched them
+OUTBOX = DATA_DIR / "outbox"
+OUTBOX.mkdir(exist_ok=True)
+OUTBOX_TTL = 12 * 3600
 
 
 class Cancelled(Exception):
@@ -208,6 +212,95 @@ def analyze(url: str, playlist: bool = True) -> dict:
     return _summarize(info)
 
 
+def split_bulk(text: str) -> list:
+    """Lines / links from a pasted block. Several links on one line are split too."""
+    out = []
+    for line in re.split(r"[\r\n]+", text or ""):
+        line = line.strip().strip(",;")
+        if not line:
+            continue
+        urls = re.findall(r"https?://\S+", line)
+        if urls:
+            out += [u.rstrip(",;") for u in urls]
+        else:
+            out.append(line)
+    seen, uniq = set(), []
+    for x in out:
+        if x not in seen:
+            seen.add(x)
+            uniq.append(x)
+    return uniq[:500]
+
+
+YT_VIDEO_RE = re.compile(r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/)|youtu\.be/)([\w-]{11})")
+
+
+def _youtube_oembed(url: str):
+    """Title + thumbnail of a single YouTube video without a full extraction (fast, no bot checks)."""
+    m = YT_VIDEO_RE.search(url)
+    if not m or "list=" in url:
+        return None
+    from urllib.parse import quote
+    from . import net
+    vid = m.group(1)
+    watch = f"https://www.youtube.com/watch?v={vid}"
+    try:
+        d = net.get_json(f"https://www.youtube.com/oembed?format=json&url={quote(watch, safe='')}", timeout=10)
+    except Exception:
+        return None
+    return {"type": "video", "id": vid, "title": d.get("title") or vid, "url": watch, "duration": None,
+            "uploader": d.get("author_name"), "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"}
+
+
+def analyze_bulk(lines: list) -> dict:
+    """Load many links / playlists / song names at once and merge them into one list."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(line):
+        is_url = bool(re.match(r"^https?://", line)) or bool(re.match(r"^([\w-]+\.)+[a-z]{2,}(/|$)", line, re.I))
+        url = (line if line.startswith("http") else "https://" + line) if is_url else f"ytsearch1:{line}"
+        quick = _youtube_oembed(url) if is_url else None
+        if quick:
+            return line, is_url, quick, ""
+        try:
+            return line, is_url, analyze(url), ""
+        except Exception as e:
+            return line, is_url, None, str(e)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(one, lines))
+    # retry failures once, one at a time (sites dislike bursts of requests)
+    for n, (line, is_url, res, err) in enumerate(results):
+        if err and "404" not in err:
+            time.sleep(1)
+            results[n] = one(line)
+    entries, errors, groups = [], [], 0
+    for line, is_url, res, err in results:
+        if err or not res:
+            errors.append({"line": line, "error": err or "Nothing found"})
+            continue
+        if res["type"] == "playlist" and is_url:
+            groups += 1
+            for e in res["entries"]:
+                entries.append(dict(e, group=res["title"], pl_index=e["index"]))
+        elif res["type"] == "playlist":  # a search: take the best match
+            if res["entries"]:
+                e = res["entries"][0]
+                entries.append(dict(e, group="", query=line))
+            else:
+                errors.append({"line": line, "error": "No results"})
+        else:
+            entries.append({"id": res.get("id"), "title": res.get("title"), "url": res.get("url") or line,
+                            "duration": res.get("duration"), "uploader": res.get("uploader"),
+                            "thumbnail": res.get("thumbnail"), "group": ""})
+    for i, e in enumerate(entries, 1):
+        e["index"] = i
+    return {"type": "playlist", "bulk": True, "id": "bulk", "url": "", "title": f"{len(entries)} items from {len(lines)} lines",
+            "uploader": f"{groups} playlist{'s' if groups != 1 else ''}" if groups else "",
+            "thumbnail": entries[0]["thumbnail"] if entries else "", "count": len(entries),
+            "entries": entries, "errors": errors}
+
+
 # --------------------------------------------------------------------------- jobs
 
 class Job:
@@ -218,6 +311,10 @@ class Job:
         self.title = options.get("title") or url
         self.thumbnail = options.get("thumbnail") or ""
         self.mode = options.get("mode", "video")
+        self.destination = "library" if options.get("destination") == "library" else "device"
+        self.device_id = options.get("device_id") or ""
+        self.outputs = []      # files waiting in the outbox for the device
+        self.info_meta = {}
         self.status = "queued"   # queued, running, processing, done, error, cancelled
         self.progress = 0.0
         self.speed = None
@@ -238,8 +335,10 @@ class Job:
     def public(self) -> dict:
         return {k: getattr(self, k) for k in (
             "id", "url", "title", "thumbnail", "mode", "status", "progress", "speed", "eta",
-            "downloaded", "total", "part", "parts", "stage", "error", "library_id", "created")} | {
-            "playlist": self.options.get("playlist_title") or ""}
+            "downloaded", "total", "part", "parts", "stage", "error", "library_id", "created",
+            "destination", "device_id")} | {
+            "playlist": self.options.get("playlist_title") or "",
+            "outputs": [{k: v for k, v in o.items() if k != "path"} for o in self.outputs]}
 
     def publish(self, force=False):
         now = time.time()
@@ -395,6 +494,10 @@ def build_opts(job: Job, folder: Path) -> dict:
 
 
 def _target_folder(job: Job) -> Path:
+    if job.destination == "device":
+        folder = OUTBOX / job.id
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
     root = settings.download_dir()
     sub = {"video": "Videos", "audio": "Music", "subtitles": "Subtitles", "thumbnail": "Thumbnails"}[job.mode]
     folder = root / sub
@@ -529,12 +632,18 @@ def run_job(job: Job):
         if job.mode == "video" and not job.options.get("include_audio", True):
             _strip_audio(main)
         extras = [f for f in files if f != main]
-        item = library.add(main, extras, {
-            "title": job.title, "url": job.url, "uploader": info.get("uploader") or info.get("channel"),
-            "duration": info.get("duration"), "thumbnail": info.get("thumbnail"),
-            "playlist": job.options.get("playlist_title") or ""})
-        job.library_id = item["id"]
-        job.status, job.progress, job.stage = "done", 100.0, "Completed"
+        job.info_meta = {"title": job.title, "url": job.url, "uploader": info.get("uploader") or info.get("channel"),
+                         "duration": info.get("duration"), "thumbnail": info.get("thumbnail"),
+                         "playlist": job.options.get("playlist_title") or ""}
+        if job.destination == "device":
+            job.outputs = [{"index": i, "name": f.name, "size": f.stat().st_size, "kind": library.kind_of(f),
+                            "path": str(f)} for i, f in enumerate([main] + extras)]
+            job.stage = "Ready to save"
+        else:
+            item = library.add(main, extras, job.info_meta)
+            job.library_id = item["id"]
+            job.stage = "Completed"
+        job.status, job.progress = "done", 100.0
     except Cancelled:
         job.status, job.stage = "cancelled", "Cancelled"
         if base:
@@ -548,7 +657,48 @@ def run_job(job: Job):
             log.exception("Job failed")
             job.status, job.error, job.stage = "error", clean_error(e), "Failed"
     shutil.rmtree(TMP_DIR / job.id, ignore_errors=True)
+    if job.destination == "device" and job.status != "done":
+        shutil.rmtree(OUTBOX / job.id, ignore_errors=True)
     job.publish(force=True)
+
+
+def keep_in_library(job: Job) -> dict:
+    """Move a 'this device' download into the library on the PC."""
+    if job.destination != "device" or not job.outputs:
+        raise RuntimeError("Nothing to keep")
+    tmp = Job(job.url, dict(job.options, destination="library"))
+    tmp.mode = job.mode
+    folder = _target_folder(tmp)
+    moved = []
+    for o in job.outputs:
+        src = Path(o["path"])
+        if src.exists():
+            dest = folder / src.name
+            shutil.move(str(src), str(dest))
+            moved.append(dest)
+    if not moved:
+        raise RuntimeError("The file is gone (it was already cleaned up)")
+    item = library.add(moved[0], moved[1:], job.info_meta or {"title": job.title, "url": job.url})
+    shutil.rmtree(OUTBOX / job.id, ignore_errors=True)
+    job.outputs, job.destination, job.library_id, job.stage = [], "library", item["id"], "Saved to library"
+    job.publish(force=True)
+    return item
+
+
+def cleanup_outbox():
+    """Delete device downloads nobody collected (runs in the background)."""
+    now = time.time()
+    for d in OUTBOX.iterdir():
+        try:
+            if d.is_dir() and now - d.stat().st_mtime > OUTBOX_TTL:
+                shutil.rmtree(d, ignore_errors=True)
+                job = manager.jobs.get(d.name)
+                if job:
+                    job.outputs = []
+                    job.stage = "Expired"
+                    job.publish(force=True)
+        except OSError:
+            pass
 
 
 class Manager:
@@ -613,6 +763,7 @@ class Manager:
             if job and job.status in ("running", "processing"):
                 return
             self.jobs.pop(job_id, None)
+        shutil.rmtree(OUTBOX / job_id, ignore_errors=True)
         events.publish("job_removed", {"id": job_id})
 
     def clear_finished(self):
@@ -620,6 +771,7 @@ class Manager:
             for jid, j in list(self.jobs.items()):
                 if j.status in ("done", "error", "cancelled"):
                     self.jobs.pop(jid)
+                    shutil.rmtree(OUTBOX / jid, ignore_errors=True)
                     events.publish("job_removed", {"id": jid})
 
     def list(self):

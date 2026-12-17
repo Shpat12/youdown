@@ -40,6 +40,8 @@ def _already_running(port: int) -> bool:
 
 def _port_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name != "nt":  # ignore sockets of a just-closed instance (TIME_WAIT)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("0.0.0.0", port))
             return True
@@ -81,6 +83,18 @@ def main():
     library.load()
     server.PORT["value"] = port
 
+    # downloads waiting for a device don't survive a restart (the queue is gone too)
+    import shutil
+    from . import jobs
+    for d in jobs.OUTBOX.iterdir():
+        shutil.rmtree(d, ignore_errors=True)
+
+    def housekeeping():
+        while True:
+            time.sleep(600)
+            jobs.cleanup_outbox()
+
+    threading.Thread(target=housekeeping, daemon=True).start()
     threading.Thread(target=tools.prefetch, daemon=True).start()
     threading.Thread(target=libs.background_loop, daemon=True).start()
     if settings.get("auto_update_app"):

@@ -180,15 +180,48 @@ async def download(request: Request):
     items = data.get("items") or ([{"url": data["url"]}] if data.get("url") else [])
     if not items:
         raise HTTPException(400, "Nothing to download")
-    base = data.get("options") or {}
+    base = dict(data.get("options") or {})
+    if base.get("destination") not in ("device", "library"):
+        base["destination"] = settings.get("save_to") or "device"
+    base["device_id"] = data.get("device_id") or ""
     created = []
     for it in items:
         opts = dict(base)
-        opts.update({k: it[k] for k in ("title", "thumbnail", "playlist_index") if it.get(k)})
-        if data.get("playlist_title"):
+        opts.update({k: it[k] for k in ("title", "thumbnail", "playlist_index", "playlist_title") if it.get(k)})
+        if data.get("playlist_title") and not it.get("playlist_title"):
             opts["playlist_title"] = data["playlist_title"]
         created.append(jobs.manager.add(it["url"], opts).public())
     return {"jobs": created}
+
+
+@app.post("/api/bulk")
+async def bulk(request: Request):
+    data = await body(request)
+    lines = jobs.split_bulk(data.get("text") or "\n".join(data.get("lines") or []))
+    if not lines:
+        raise HTTPException(400, "Paste some links or song names first")
+    return await threaded(jobs.analyze_bulk, lines)
+
+
+@app.get("/api/jobs/{job_id}/file/{index}")
+async def job_file(job_id: str, index: int, request: Request, download: int = 1):
+    """Files of a 'save to this device' download."""
+    job = jobs.manager.jobs.get(job_id)
+    if not job or index >= len(job.outputs):
+        raise HTTPException(404, "This file is no longer available")
+    return _file_response(Path(job.outputs[index]["path"]), bool(download), request)
+
+
+@app.post("/api/jobs/{job_id}/keep")
+async def keep_job(job_id: str):
+    job = jobs.manager.jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Download not found")
+    try:
+        item = await threaded(jobs.keep_in_library, job)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "library_id": item["id"]}
 
 
 @app.get("/api/jobs")

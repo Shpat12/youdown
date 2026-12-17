@@ -16,6 +16,7 @@ DEFAULTS = {
     "auto_update": True,       # auto-update yt-dlp when a new version is published
     "auto_update_app": True,   # notify about new YouDown releases
     "default_mode": "video",
+    "save_to": "device",       # "device": straight to the device that asked; "library": keep on the PC
     "default_quality": "1080",
     "video_container": "mp4",
     "video_codec": "auto",

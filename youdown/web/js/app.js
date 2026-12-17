@@ -79,6 +79,8 @@ const S = {
   deviceName: localStorage.getItem('yd-device-name') || '',
   uploads: {},
   langFilter: '',
+  bulk: !!localStorage.getItem('yd-bulk'),
+  bulkText: '',
 };
 
 // ------------------------------------------------------------------ api
@@ -237,6 +239,7 @@ function connectEvents() {
     S.jobs = new Map(d.jobs.map((j) => [j.id, j]));
     S.status = d.status;
     S.devices = d.devices || [];
+    S.jobs.forEach(deliver);
     updateBadges();
     if (S.route === 'devices') renderDeviceList();
     if (S.route === 'queue') renderPage();
@@ -275,7 +278,9 @@ function softRefresh(routes) {
 function onJob(j) {
   const prev = S.jobs.get(j.id);
   S.jobs.set(j.id, j);
-  if (j.status === 'done' && prev && prev.status !== 'done') {
+  if (j.status === 'done' && j.destination === 'device') {
+    deliver(j);
+  } else if (j.status === 'done' && prev && prev.status !== 'done') {
     toast(`<b>Downloaded</b><div class="small muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(j.title)}</div>`,
       'ok', { action: 'Open', onAction: () => j.library_id && openItem(j.library_id) });
   } else if (j.status === 'error' && prev && prev.status !== 'error') {
@@ -287,6 +292,22 @@ function onJob(j) {
     if (el) el.outerHTML = jobCard(j);
     else renderPage(true);
   }
+}
+
+// "Save to this device": when a job made by this browser is ready, the browser downloads it.
+const delivered = new Set(JSON.parse(localStorage.getItem('yd-delivered') || '[]'));
+function saveFile(href) {
+  const a = document.createElement('a');
+  a.href = href; a.download = ''; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+function deliver(j) {
+  if (j.destination !== 'device' || j.status !== 'done' || !j.outputs || !j.outputs.length) return;
+  if (j.device_id !== S.deviceId || delivered.has(j.id)) return;
+  delivered.add(j.id);
+  localStorage.setItem('yd-delivered', JSON.stringify(Array.from(delivered).slice(-500)));
+  j.outputs.forEach((o, n) => setTimeout(() => saveFile(`/api/jobs/${j.id}/file/${o.index}`), n * 900));
+  toast(`<b>Saving to this device</b><div class="small muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(j.title)}</div>`, 'ok', { icon: 'download' });
 }
 
 function activeCount() {
@@ -444,9 +465,28 @@ function bindLogin() {
 }
 
 // ------------------------------------------------------------------ download page
+const OPT_KEYS = ['mode', 'quality', 'container', 'codec', 'include_audio', 'subs_on', 'subs', 'thumb_embed', 'thumb_save',
+  'thumb_format', 'metadata', 'audio_format', 'audio_quality', 'destination'];
+function savedOpts() {
+  try { return JSON.parse(localStorage.getItem('yd-opts') || '{}'); } catch (_) { return {}; }
+}
+function rememberOpts() {
+  if (!S.opts) return;
+  const o = {};
+  OPT_KEYS.forEach((k) => { o[k] = S.opts[k]; });
+  localStorage.setItem('yd-opts', JSON.stringify(o));
+}
 function defaultOpts() {
+  const base = baseOpts();
+  const saved = savedOpts();
+  OPT_KEYS.forEach((k) => { if (saved[k] !== undefined && saved[k] !== null) base[k] = saved[k]; });
+  base.subs = Object.assign(baseOpts().subs, saved.subs || {});
+  return base;
+}
+function baseOpts() {
   const s = S.settings || {};
   return {
+    destination: s.save_to || 'device',
     mode: s.default_mode || 'video',
     quality: s.default_quality || '1080',
     format_id: null,
@@ -481,22 +521,74 @@ function pageDownload() {
     <section class="hero">
       <h1>Download <span class="grad-text">anything</span>,<br>in any quality.</h1>
       <p>Videos up to 8K, music in MP3/FLAC, subtitles and whole playlists. Paste a link or search.</p>
-      <form class="urlbar" id="url-form" autocomplete="off">
+      <div class="seg" style="margin-top:24px">
+        <button type="button" class="${S.bulk ? '' : 'on'}" data-act="bulk-mode" data-v="0">${I('link', 'sm')}One link</button>
+        <button type="button" class="${S.bulk ? 'on' : ''}" data-act="bulk-mode" data-v="1">${I('list', 'sm')}Bulk: many links & songs</button>
+      </div>
+      ${S.bulk ? `
+      <form class="urlbar bulkbar" id="bulk-form" autocomplete="off">
+        <textarea id="bulk" rows="6" placeholder="Paste many links or song names — one per line.&#10;Videos, songs and playlists can be mixed; playlists are expanded.&#10;&#10;https://youtube.com/watch?v=…&#10;https://youtube.com/playlist?list=…&#10;Adele - Hello">${esc(S.bulkText)}</textarea>
+        <div class="row" style="width:100%">
+          <button type="button" class="btn ghost" data-act="paste-bulk">${I('clipboard')}<span>Paste</span></button>
+          <span class="spacer"></span>
+          <span class="small dim" id="bulk-count">${bulkCount()}</span>
+          <button type="submit" class="btn primary" ${S.analyzing ? 'disabled' : ''}>${S.analyzing ? '<span class="loader"></span>' : I('list')}<span>${S.analyzing ? 'Loading' : 'Load all'}</span></button>
+        </div>
+      </form>` : `
+      <form class="urlbar" id="url-form" autocomplete="off" style="margin-top:14px">
         ${I('link')}
         <input id="url" type="text" inputmode="url" placeholder="Paste a YouTube link or type to search…" value="${esc(S.input)}" enterkeyhint="go">
         <button type="button" class="btn ghost" data-act="paste">${I('clipboard')}<span>Paste</span></button>
         <button type="submit" class="btn primary" ${S.analyzing ? 'disabled' : ''}>${S.analyzing ? '<span class="loader"></span>' : I('search')}<span>${S.analyzing ? 'Loading' : 'Go'}</span></button>
-      </form>
+      </form>`}
       <div class="hint-chips"><span>YouTube</span><span>YouTube Music</span><span>Playlists</span><span>Shorts</span><span>+1000 other sites</span></div>
     </section>
     <div id="result">${resultHTML()}</div>`;
 }
 
+function bulkCount() {
+  const n = (S.bulkText || '').split(/\n+/).map((x) => x.trim()).filter(Boolean).length;
+  return n ? n + ' line' + (n > 1 ? 's' : '') : '';
+}
+
 function afterDownloadRender() {
   renderBanner();
   const f = $('#url-form');
-  f.addEventListener('submit', (e) => { e.preventDefault(); analyze($('#url').value); });
-  $('#url').addEventListener('input', (e) => { S.input = e.target.value; });
+  if (f) {
+    f.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = $('#url').value;
+      if ((v.match(/https?:\/\//g) || []).length > 1) { S.bulk = true; S.bulkText = v.replace(/\s+(?=https?:\/\/)/g, '\n'); renderPage(true); analyzeBulk(S.bulkText); return; }
+      analyze(v);
+    });
+    $('#url').addEventListener('input', (e) => { S.input = e.target.value; });
+  }
+  const b = $('#bulk-form');
+  if (b) {
+    b.addEventListener('submit', (e) => { e.preventDefault(); analyzeBulk($('#bulk').value); });
+    $('#bulk').addEventListener('input', (e) => { S.bulkText = e.target.value; $('#bulk-count').textContent = bulkCount(); });
+  }
+}
+
+async function analyzeBulk(text) {
+  S.bulkText = text || '';
+  if (!S.bulkText.trim()) { toast('Paste some links or song names first', 'err'); return; }
+  S.analyzing = true; S.error = ''; S.analysis = null;
+  rerenderResult(true);
+  const btn = $('#bulk-form button[type=submit]');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="loader"></span><span>Loading</span>'; }
+  try {
+    const data = await api('/api/bulk', { body: { text: S.bulkText } });
+    if (S.opts) rememberOpts();
+    S.opts = defaultOpts();
+    S.analysis = data;
+    S.plSel = new Set(data.entries.map((e) => e.index));
+    S.plFilter = '';
+    if (!data.entries.length) S.error = data.errors.map((x) => x.line + ': ' + x.error).join('\n') || 'Nothing found';
+  } catch (e) { S.error = e.message; }
+  S.analyzing = false;
+  rerenderResult(true);
+  if (btn) { btn.disabled = false; btn.innerHTML = I('list') + '<span>Load all</span>'; }
 }
 
 function resultHTML() {
@@ -532,7 +624,8 @@ async function analyze(raw, playlist = true) {
   try {
     const data = isUrl(url) ? await api('/api/info', { body: { url, playlist } }) : await api('/api/search', { body: { q: url } });
     S.analysis = data;
-    S.opts = Object.assign(defaultOpts(), { mode: S.opts ? S.opts.mode : defaultOpts().mode });
+    if (S.opts) rememberOpts();
+    S.opts = defaultOpts();
     if (data.type === 'playlist') {
       S.plSel = new Set(data.search ? [] : data.entries.map((e) => e.index));
       S.plFilter = '';
@@ -559,7 +652,7 @@ function rerenderResult(scrollTo) {
   if (!r) return;
   r.innerHTML = resultHTML();
   const btn = $('#url-form button[type=submit]');
-  if (btn) {
+  if (btn && !S.bulk) {
     btn.disabled = S.analyzing;
     btn.innerHTML = (S.analyzing ? '<span class="loader"></span>' : I('search')) + `<span>${S.analyzing ? 'Loading' : 'Go'}</span>`;
   }
@@ -611,10 +704,12 @@ function playlistHTML(a) {
     <div class="media-head">
       ${thumbHTML(a.thumbnail, null, `<span class="dur">${I('list', 'sm')} ${a.count}</span>`)}
       <div>
-        <div class="mode-tag">${a.search ? I('search', 'sm') + ' Search' : I('list', 'sm') + ' Playlist'}</div>
+        <div class="mode-tag">${a.bulk ? I('layers', 'sm') + ' Bulk' : a.search ? I('search', 'sm') + ' Search' : I('list', 'sm') + ' Playlist'}</div>
         <h2 style="margin-top:8px">${esc(a.title)}</h2>
         <div class="meta">${a.uploader ? `<span>${I('user', 'sm')}${esc(a.uploader)}</span>` : ''}<span>${a.count} ${a.search ? 'results' : 'videos'}</span></div>
-        ${hasVideoParam && !a.search ? `<button class="btn sm" style="margin-top:12px" data-act="only-video">${I('video', 'sm')} Just the video I linked</button>` : ''}
+        ${a.errors && a.errors.length ? `<div class="notice" style="margin-top:12px">${I('alert')}<div><b>${a.errors.length} line${a.errors.length > 1 ? 's' : ''} couldn't be loaded</b>
+          <div class="small muted" style="margin-top:4px">${a.errors.slice(0, 6).map((x) => esc(x.line.slice(0, 80)) + ' — ' + esc(x.error.slice(0, 90))).join('<br>')}</div></div></div>` : ''}
+        ${hasVideoParam && !a.search && !a.bulk ? `<button class="btn sm" style="margin-top:12px" data-act="only-video">${I('video', 'sm')} Just the video I linked</button>` : ''}
       </div>
     </div>
     <div class="pl-toolbar">
@@ -627,7 +722,7 @@ function playlistHTML(a) {
         <span class="check">${I('check')}</span>
         <span class="n">${e.index}</span>
         ${thumbHTML(e.thumbnail, null)}
-        <div style="min-width:0"><div class="t">${esc(e.title)}</div><div class="tiny dim">${esc(e.uploader || '')}</div></div>
+        <div style="min-width:0"><div class="t">${esc(e.title)}</div><div class="tiny dim">${e.group ? I('list', 'sm') + ' ' + esc(e.group) + ' · ' : ''}${e.query ? '“' + esc(e.query) + '” · ' : ''}${esc(e.uploader || '')}</div></div>
         <span class="row"><span class="tiny dim d">${fmtDur(e.duration)}</span>
           <button class="btn icon sm ghost" data-act="pl-open" data-url="${esc(e.url)}" title="Choose exact quality">${I('settings', 'sm')}</button></span>
       </div>`).join('') || '<div class="empty small">Nothing matches.</div>'}
@@ -651,6 +746,14 @@ function optionsHTML(a) {
       <p class="small muted">Saves the video's thumbnail in the highest resolution available.</p>`;
   return `<div class="seg" role="tablist">${modes.map(([m, l]) => `<button type="button" class="${o.mode === m ? 'on' : ''}" data-act="mode" data-v="${m}">${I(MODE_ICON[m], 'sm')}${l}</button>`).join('')}</div>
     <div style="margin-top:6px">${body}</div>
+    <div class="section-title">Save to</div>
+    <div class="seg dest">
+      <button type="button" class="${o.destination !== 'library' ? 'on' : ''}" data-act="set" data-k="destination" data-v="device">${I(S.local ? 'monitor' : 'phone', 'sm')}This device</button>
+      <button type="button" class="${o.destination === 'library' ? 'on' : ''}" data-act="set" data-k="destination" data-v="library">${I('grid', 'sm')}Library on the PC</button>
+    </div>
+    <p class="tiny dim" style="margin:8px 0 0">${o.destination === 'library'
+      ? 'Kept in YouDown\'s library on the PC — play, share or send it later.'
+      : (S.local ? 'Saved straight to your browser\'s Downloads folder. Not added to the library.' : 'Saved straight to this phone/computer when ready. Not kept on the PC.')}</p>
     <div class="dl-bar ${isPl ? 'sticky-dl' : ''}">
       <div class="sum"><b>${esc(summary(a))}</b>${esc(sizeHint(a))}</div>
       <button class="btn primary lg" data-act="download" ${isPl && !S.plSel.size ? 'disabled' : ''}>${I('download')} ${isPl ? `Download ${S.plSel.size}` : 'Download'}</button>
@@ -794,6 +897,7 @@ function sizeHint(a) {
 }
 
 function rerenderOpts() {
+  rememberOpts();
   const el = $('#opts');
   if (el && S.analysis) el.innerHTML = optionsHTML(S.analysis);
 }
@@ -827,20 +931,23 @@ async function startDownload() {
     } : null,
     thumbnail_opts: { embed: o.thumb_embed, save: o.thumb_save || o.mode === 'thumbnail', format: o.thumb_format },
     metadata: o.metadata,
+    destination: o.destination === 'library' ? 'library' : 'device',
   };
   let items, playlistTitle = '';
   if (a.type === 'playlist') {
-    items = a.entries.filter((e) => S.plSel.has(e.index)).map((e) => ({ url: e.url, title: e.title, thumbnail: e.thumbnail, playlist_index: a.search ? null : e.index }));
-    if (!a.search) playlistTitle = a.title;
+    items = a.entries.filter((e) => S.plSel.has(e.index)).map((e) => (a.bulk
+      ? { url: e.url, title: e.title, thumbnail: e.thumbnail, playlist_title: e.group || null, playlist_index: e.group ? e.pl_index : null }
+      : { url: e.url, title: e.title, thumbnail: e.thumbnail, playlist_index: a.search ? null : e.index }));
+    if (!a.search && !a.bulk) playlistTitle = a.title;
   } else {
     items = [{ url: a.url || S.input, title: a.title, thumbnail: a.thumbnail }];
   }
   if (!items.length) return;
   try {
-    const res = await api('/api/download', { body: { items, options, playlist_title: playlistTitle } });
+    const res = await api('/api/download', { body: { items, options, playlist_title: playlistTitle, device_id: S.deviceId } });
     res.jobs.forEach((j) => S.jobs.set(j.id, j));
     updateBadges();
-    toast(`<b>${items.length > 1 ? items.length + ' downloads' : 'Download'} started</b>`, 'ok', {
+    toast(`<b>${items.length > 1 ? items.length + ' downloads' : 'Download'} started</b>${options.destination === 'device' ? '<div class="small muted">Saves to this device when ready — keep this page open</div>' : ''}`, 'ok', {
       icon: 'download', action: 'View queue', onAction: () => { location.hash = '#/queue'; },
     });
   } catch (e) { toast(e.message, 'err'); }
@@ -870,7 +977,7 @@ function jobCard(j) {
   if (st === 'running' && j.speed) info.push(fmtBytes(j.speed) + '/s');
   if (st === 'running' && j.eta != null) info.push(fmtEta(j.eta));
   if (st === 'running' && j.parts > 1) info.push(`part ${j.part}/${j.parts}`);
-  const stageTxt = st === 'queued' ? 'Waiting…' : st === 'done' ? '<span class="status-done">✓ Completed</span>'
+  const stageTxt = st === 'queued' ? 'Waiting…' : st === 'done' ? `<span class="status-done">✓ ${j.destination === 'device' ? (j.outputs && j.outputs.length ? (j.device_id === S.deviceId ? 'Ready — saved to this device' : 'Ready for another device') : esc(j.stage || 'Done')) : 'In your library'}</span>`
     : st === 'error' ? '<span class="status-error">Failed</span>' : st === 'cancelled' ? 'Cancelled' : esc(j.stage || 'Starting');
   return `<div class="job" id="job-${j.id}">
     ${thumbHTML(j.thumbnail, null)}
@@ -883,6 +990,9 @@ function jobCard(j) {
     <div class="acts row" style="gap:6px">
       ${st === 'running' || st === 'processing' || st === 'queued' ? `<span class="small mono" style="min-width:46px;text-align:right">${indet ? '' : Math.floor(pct) + '%'}</span><button class="btn icon sm" data-act="job-cancel" data-id="${j.id}" title="Cancel">${I('x', 'sm')}</button>` : ''}
       ${st === 'done' && j.library_id ? `<button class="btn sm primary" data-act="open-item" data-id="${j.library_id}">${I('play', 'sm')} Open</button>` : ''}
+      ${st === 'done' && j.destination === 'device' && j.outputs && j.outputs.length ? `
+        ${j.outputs.map((o) => `<a class="btn sm ${o.index === 0 ? 'primary' : ''}" href="/api/jobs/${j.id}/file/${o.index}" download title="${esc(o.name)}">${I(o.index === 0 ? 'download' : KIND_ICON[o.kind] || 'download', 'sm')} ${o.index === 0 ? 'Save' : esc(o.name.split('.').pop().toUpperCase())}</a>`).join('')}
+        <button class="btn sm" data-act="job-keep" data-id="${j.id}" title="Also keep it in the library on the PC">${I('grid', 'sm')} Keep</button>` : ''}
       ${st === 'error' || st === 'cancelled' ? `<button class="btn sm" data-act="job-retry" data-id="${j.id}">${I('refresh', 'sm')} Retry</button>` : ''}
       ${['done', 'error', 'cancelled'].includes(st) ? `<button class="btn icon sm ghost" data-act="job-remove" data-id="${j.id}" title="Remove from list">${I('x', 'sm')}</button>` : ''}
     </div></div>`;
@@ -1082,9 +1192,12 @@ function pageDevices() {
               <div class="small muted">Your private internet address:</div>
               <div class="addr"><span>${esc(t.url)}</span><button class="btn icon sm ghost" data-act="copy" data-v="${esc(t.url)}">${I('copy', 'sm')}</button></div>
               ${pin ? `<div><div class="tiny dim">PIN</div><div class="pin-show">${esc(pin)}</div></div>` : ''}
-              <div class="tiny dim">Secure HTTPS · always protected by your PIN · new address each time it starts.</div>
+              ${t.note ? `<div class="tiny" style="color:var(--warn)">${esc(t.note)}</div>` : ''}
+              <div class="tiny dim">Secure HTTPS · always protected by your PIN · new address each time it starts.
+                Won't open? Turn off "Private DNS" / ad-blocking DNS on the phone, or try mobile data.</div>
             </div></div>`
-        : t.status === 'starting' ? `<div class="row" style="margin-top:18px"><span class="loader"></span><span class="muted">Connecting to the internet… (first time downloads a small helper)</span></div>`
+        : t.status === 'starting' ? `<div class="row" style="margin-top:18px"><span class="loader"></span><span class="muted">${esc(t.note || 'Connecting to the internet…')}</span></div>
+            <p class="tiny dim">The address appears once it really works — this can take up to a minute.</p>`
         : t.status === 'error' ? `<div class="notice" style="margin-top:14px">${I('alert')}<div>${esc(t.error)}</div></div>`
         : `<p class="muted small" style="margin-top:14px">Turn this on to get a secure web address that works from any network — no router setup needed. Your PIN is always required.</p>
            ${S.local ? '' : '<p class="small dim">Only the PC running YouDown can turn this on.</p>'}`}
@@ -1165,6 +1278,7 @@ function pageSettings() {
           <div class="row"><input class="input" data-setting="download_dir" value="${esc(s.download_dir)}" ${L ? 'disabled' : ''}>
           ${S.local ? `<button class="btn" data-act="open-folder" title="Open folder">${I('folder', 'sm')}</button>` : ''}</div></label>
         <label class="field">Downloads at the same time${sel('concurrent', [[1, '1'], [2, '2'], [3, '3'], [4, '4'], [6, '6']])}</label>
+        <label class="field">Save downloads to${sel('save_to', [['device', 'The device that asked'], ['library', 'Library on this PC']])}</label>
         <label class="field">Default type${sel('default_mode', [['video', 'Video'], ['audio', 'Audio'], ['subtitles', 'Subtitles']])}</label>
         <label class="field">Default video quality${sel('default_quality', [['best', 'Best available'], ['2160', '4K (2160p)'], ['1440', '1440p'], ['1080', '1080p'], ['720', '720p'], ['480', '480p'], ['360', '360p']])}</label>
         <label class="field">Video container${sel('video_container', [['mp4', 'MP4'], ['mkv', 'MKV'], ['webm', 'WEBM']])}</label>
@@ -1297,6 +1411,13 @@ const ACT = {
     }
   },
   mode(el) { S.opts.mode = el.dataset.v; rerenderOpts(); },
+  'bulk-mode'(el) { S.bulk = el.dataset.v === '1'; localStorage.setItem('yd-bulk', S.bulk ? '1' : ''); renderPage(true); (S.bulk ? $('#bulk') : $('#url'))?.focus(); },
+  async 'paste-bulk'() {
+    try {
+      const t = await navigator.clipboard.readText();
+      if (t) { S.bulkText = (S.bulkText ? S.bulkText.trimEnd() + '\n' : '') + t.trim(); $('#bulk').value = S.bulkText; $('#bulk-count').textContent = bulkCount(); }
+    } catch (_) { $('#bulk').focus(); toast('Long-press the box and choose Paste', 'info', { icon: 'clipboard' }); }
+  },
   set(el) {
     setPath(S.opts, el.dataset.k, el.dataset.v);
     if (el.dataset.k === 'quality') S.opts.format_id = null;
@@ -1341,6 +1462,9 @@ const ACT = {
   'pl-open'(el, e) { e.stopPropagation(); S.input = el.dataset.url; const u = $('#url'); if (u) u.value = el.dataset.url; analyze(el.dataset.url, false); },
   'job-cancel'(el) { api(`/api/jobs/${el.dataset.id}/cancel`, { method: 'POST' }); },
   'job-retry'(el) { api(`/api/jobs/${el.dataset.id}/retry`, { method: 'POST' }); },
+  async 'job-keep'(el) {
+    try { await api(`/api/jobs/${el.dataset.id}/keep`, { method: 'POST' }); toast('Kept in the library', 'ok', { icon: 'grid' }); } catch (e) { toast(e.message, 'err'); }
+  },
   'job-remove'(el) { api(`/api/jobs/${el.dataset.id}`, { method: 'DELETE' }); },
   'clear-done'() { api('/api/jobs/clear', { method: 'POST' }); },
   async 'cancel-all'() { if (await confirmBox('Cancel all downloads?', 'Every queued and running download will be stopped.', 'Cancel all', true)) api('/api/jobs/cancel-all', { method: 'POST' }); },
