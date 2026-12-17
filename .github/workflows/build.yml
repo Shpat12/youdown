@@ -70,7 +70,7 @@ jobs:
       - name: Package macOS app
         if: runner.os == 'macOS'
         run: |
-          cd dist && rm -f YouDown && ditto -c -k --keepParent YouDown.app YouDown-macOS.zip && rm -rf YouDown.app
+          cd dist && rm -rf YouDown && ditto -c -k --keepParent YouDown.app YouDown-macOS.zip && rm -rf YouDown.app
 
       - name: Name Linux binary
         if: runner.os == 'Linux'
