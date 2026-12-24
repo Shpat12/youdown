@@ -33,6 +33,21 @@ Download from the [Releases](https://github.com/shpat12/youdown/releases) page:
 
 Start it — the browser opens automatically and a tray icon appears (right-click it to open the UI, show the phone address, or quit). Windows may ask whether YouDown may use the network: allow it on private networks so your phone can connect.
 
+## Android app
+
+`YouDown-Android.apk` is YouDown running entirely on the phone, with no PC needed. It's the same engine and the same screens:
+
+- Downloads are saved to **Download/YouDown** (playlists get their own folder).
+- **Share** a link from the YouTube app (or any app) to YouDown, or pick *Open with YouDown*.
+- Downloads continue in the background, with a notification you can *Quit* from.
+- yt-dlp updates itself on the phone too; FFmpeg (with MP3/Opus) and QuickJS (the YouTube helper) are built in.
+- Other devices on the same Wi-Fi can use the phone's YouDown just like the PC's.
+
+Install: download the APK on the phone, open it, and allow *Install unknown apps* for your browser when Android asks.
+Needs Android 7.0+ on a 64-bit (arm64) phone, which covers practically every phone from the last 7 years. iPhone isn't supported (Apple doesn't allow installing apps outside the App Store).
+
+**Release signing (one-time, for maintainers):** Android only installs an update if it's signed with the same key as the installed app. Add two repository secrets under *Settings → Secrets and variables → Actions*: `ANDROID_KEYSTORE_B64` (the keystore, base64) and `ANDROID_KEYSTORE_PASSWORD`. Without them CI signs with a temporary test key.
+
 ## Using it from your phone
 
 1. On the PC open **Devices** — you'll see a QR code, the address and a PIN.
