@@ -8,6 +8,7 @@ from . import APP_NAME
 FROZEN = getattr(sys, "frozen", False)
 IS_WINDOWS = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
+IS_ANDROID = os.environ.get("YOUDOWN_PLATFORM") == "android" or hasattr(sys, "getandroidapilevel")
 
 
 def resource_dir() -> Path:
@@ -21,6 +22,8 @@ def data_dir() -> Path:
     override = os.environ.get("YOUDOWN_DATA")
     if override:
         p = Path(override)
+    elif IS_ANDROID:
+        p = Path.home() / "youdown"
     elif IS_WINDOWS:
         p = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / APP_NAME
     elif IS_MAC:

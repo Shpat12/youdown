@@ -32,7 +32,7 @@ STDLIB_SKIP = {
     "xxlimited_35", "xxsubtype", "_tkinter", "idle", "pydoc", "msilib", "nis", "spwd", "crypt",
 }
 EXTRA_PACKAGES = ["websockets", "mutagen", "Cryptodome", "brotli", "requests", "urllib3", "certifi",
-                  "curl_cffi", "secretstorage", "jeepney", "uvicorn", "pystray", "qrcode"]
+                  "curl_cffi", "secretstorage", "jeepney", "uvicorn", "starlette", "anyio", "pystray", "qrcode"]
 
 
 def fetch_wheels():

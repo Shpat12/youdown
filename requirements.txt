@@ -1,5 +1,5 @@
 # web server
-fastapi>=0.110
+starlette>=0.40
 uvicorn>=0.29
 # QR codes, tray icon
 qrcode>=7.4

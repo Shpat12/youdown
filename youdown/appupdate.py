@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import GITHUB_REPO, __version__, events, net
 from .libs import parse_version
-from .paths import FROZEN, IS_WINDOWS
+from .paths import FROZEN, IS_ANDROID, IS_WINDOWS
 
 log = logging.getLogger("youdown.appupdate")
 state = {"current": __version__, "latest": "", "available": False, "url": "", "notes": "",
@@ -25,7 +25,7 @@ def check():
         asset = ""
         for a in rel.get("assets", []):
             n = a["name"].lower()
-            if IS_WINDOWS and n.endswith("setup.exe"):
+            if (IS_WINDOWS and n.endswith("setup.exe")) or (IS_ANDROID and n.endswith(".apk")):
                 asset = a["browser_download_url"]
         state["asset"] = asset
     except Exception as e:

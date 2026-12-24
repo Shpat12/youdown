@@ -1,5 +1,5 @@
 """YouDown - a modern video / music / subtitle downloader powered by yt-dlp."""
 
 APP_NAME = "YouDown"
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 GITHUB_REPO = "shpat12/youdown"

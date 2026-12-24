@@ -194,6 +194,7 @@ function guessDeviceName() {
   const ua = navigator.userAgent;
   if (/iPhone/.test(ua)) return 'iPhone';
   if (/iPad/.test(ua)) return 'iPad';
+  if (window.YouDownAndroid) return 'This phone';
   if (/Android/.test(ua)) return 'Android phone';
   if (/Windows/.test(ua)) return 'Windows PC';
   if (/Mac/.test(ua)) return 'Mac';
@@ -201,7 +202,7 @@ function guessDeviceName() {
 }
 
 async function registerDevice() {
-  if (!S.deviceName) S.deviceName = S.local ? 'This PC' : guessDeviceName();
+  if (!S.deviceName) S.deviceName = isPC() ? 'This PC' : guessDeviceName();
   try {
     const d = await api('/api/devices/register', { body: { id: S.deviceId, name: S.deviceName } });
     S.deviceId = d.id;
@@ -310,7 +311,15 @@ function onJob(j) {
 
 // "Save to this device": when a job made by this browser is ready, the browser downloads it.
 const delivered = new Set(JSON.parse(localStorage.getItem('yd-delivered') || '[]'));
+// Inside the Android app, files are written by the app itself into Download/YouDown/<folder>
+const AND = window.YouDownAndroid || null;
+const absUrl = (u) => new URL(u, location.href).href;
+window.ydAndroidSaved = (name, ok, msg) => {
+  if (ok) toast(`Saved to <b>${esc(msg || 'Download/YouDown')}</b><div class="small muted">${esc(name)}</div>`, 'ok', { icon: 'download' });
+  else toast(`Couldn't save ${esc(name)}: ${esc(msg)}`, 'err', { duration: 8000 });
+};
 function saveFile(href) {
+  if (AND) { AND.save(absUrl(href), '', ''); return; }
   const a = document.createElement('a');
   a.href = href; a.download = ''; a.rel = 'noopener';
   document.body.appendChild(a); a.click(); a.remove();
@@ -388,6 +397,15 @@ async function saveBatch(id, how) {
   if (!b) return;
   const files = batchFiles(b);
   if (!files.length) { toast('These files are no longer on the PC', 'err'); return; }
+  if (!how && AND) {
+    files.forEach(({ j, o }) => {
+      let folder = safeName(b.name);
+      if (j.playlist && safeName(j.playlist) !== safeName(b.name)) folder += '/' + safeName(j.playlist);
+      AND.save(absUrl(`/api/jobs/${j.id}/file/${o.index}`), folder, o.name);
+    });
+    toast(`Saving ${files.length} files to <b>Download/YouDown/${esc(safeName(b.name))}</b>`, 'info', { icon: 'folder', duration: 6000 });
+    return;
+  }
   if (!how && window.showDirectoryPicker) {
     try {
       const parent = await pickParentDir();
@@ -535,6 +553,8 @@ function render() {
   updateBadges();
   updateConn();
 }
+
+function isPC() { return S.local && !window.YouDownAndroid; }
 
 function themeIcon() { return document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon'; }
 
@@ -902,7 +922,7 @@ function optionsHTML(a) {
 
 function destChips(o) {
   const g = (S.status && S.status.gdrive) || {};
-  const d = [['device', S.local ? 'monitor' : 'phone', 'This device'], ['library', 'grid', 'Library on the PC'],
+  const d = [['device', S.local ? 'monitor' : 'phone', 'This device'], ['library', 'grid', window.YouDownAndroid ? 'Library in the app' : 'Library on the PC'],
     ['drive', 'cloud', 'Google Drive' + (g.connected ? '' : ' (connect first)')]];
   return `<div class="chips">${d.map(([v, ic, label]) => `<button type="button" class="chip ${o.destinations.includes(v) ? 'on' : ''}" data-act="dest" data-v="${v}">
     <span class="check ${o.destinations.includes(v) ? 'on' : ''}" style="width:18px;height:18px;border-radius:6px">${I('check')}</span>${I(ic, 'sm')}${label}</button>`).join('')}</div>`;
@@ -910,7 +930,7 @@ function destChips(o) {
 
 function destText(o, isPl) {
   const t = [];
-  if (o.destinations.includes('device')) t.push(isPl ? 'downloads to this device as a folder when everything is ready' : (S.local ? 'goes to your browser\'s Downloads folder' : 'goes straight to this device'));
+  if (o.destinations.includes('device')) t.push(AND ? (isPl ? 'saved to Download/YouDown as a folder' : 'saved to the phone\'s Download/YouDown folder') : isPl ? 'downloads to this device as a folder when everything is ready' : (S.local ? 'goes to your browser\'s Downloads folder' : 'goes straight to this device'));
   if (o.destinations.includes('library')) t.push('kept in the library on the PC');
   if (o.destinations.includes('drive')) t.push('uploaded to a public Google Drive folder (you get the link)');
   return t.length ? t.join(' · ').replace(/^./, (c) => c.toUpperCase()) + '.' : 'Pick at least one place.';
@@ -1174,7 +1194,7 @@ function pageLibrary() {
   const counts = { all: S.library.length, video: 0, audio: 0, subtitle: 0, image: 0 };
   S.library.forEach((i) => { counts[i.kind] = (counts[i.kind] || 0) + 1; });
   const filters = [['all', 'All'], ['video', 'Videos'], ['audio', 'Music'], ['subtitle', 'Subtitles'], ['image', 'Images']].filter(([k]) => k === 'all' || counts[k]);
-  return `<div class="page-head"><div><h1>Library</h1><p>${S.library.length} item${S.library.length === 1 ? '' : 's'} downloaded${S.local ? ` · <a href="#" data-act="open-folder">open folder</a>` : ''}</p></div></div>
+  return `<div class="page-head"><div><h1>Library</h1><p>${S.library.length} item${S.library.length === 1 ? '' : 's'} downloaded${isPC() ? ` · <a href="#" data-act="open-folder">open folder</a>` : ''}</p></div></div>
     <div class="lib-toolbar">
       <div class="seg">${filters.map(([k, l]) => `<button class="${S.libFilter === k ? 'on' : ''}" data-act="lib-filter" data-v="${k}">${l} <span class="dim tiny">${counts[k] || 0}</span></button>`).join('')}</div>
       <div class="search">${I('search', 'sm')}<input class="input" id="lib-q" placeholder="Search your downloads" value="${esc(S.libQuery)}"></div>
@@ -1237,7 +1257,7 @@ function openItem(id, fallback) {
   } else {
     player = `<div class="notice info">${I('captions')}<div><b>${esc(it.file.name)}</b><div class="small muted">${fmtBytes(it.file.size)}</div></div></div>`;
   }
-  const canShare = !!navigator.share;
+  const canShare = !!navigator.share || !!AND;
   const others = S.devices.filter((d) => d.online && d.id !== S.deviceId);
   const m = modal(`<div class="modal-head"><h3>${esc(it.title)}</h3><button class="btn icon ghost" data-close>${I('x')}</button></div>
     <div class="modal-body">
@@ -1252,7 +1272,7 @@ function openItem(id, fallback) {
         <button class="btn" data-a="send">${I('send')}Send to device${others.length ? ` <span class="badge">${others.length}</span>` : ''}</button>
         <button class="btn" data-a="drive">${I('cloud')}${it.gdrive ? 'Upload again' : 'Google Drive'}</button>
         ${it.gdrive ? `<a class="btn" href="${esc(it.gdrive)}" target="_blank" rel="noopener">${I('external')}Open in Drive</a>` : ''}
-        ${S.local ? `<button class="btn" data-a="reveal">${I('folder')}Show in folder</button>` : ''}
+        ${isPC() ? `<button class="btn" data-a="reveal">${I('folder')}Show in folder</button>` : ''}
         ${it.url ? `<a class="btn" href="${esc(it.url)}" target="_blank" rel="noopener">${I('external')}Original page</a>` : ''}
         <button class="btn danger" data-a="delete">${I('trash')}Delete</button>
       </div>
@@ -1281,6 +1301,7 @@ function openItem(id, fallback) {
 
 async function shareItem(it, btn) {
   const url = location.origin + fileUrl(it, true);
+  if (AND) { AND.share(absUrl(fileUrl(it)), it.file.name, it.file.mime || ''); return; }
   try {
     if (navigator.canShare && it.file.size < 300 * 1024 * 1024) {
       btn.innerHTML = '<span class="loader"></span>Preparing…';
@@ -1353,7 +1374,7 @@ function pageDevices() {
       <div class="card">
         <div class="row"><div class="feature" style="padding:0;border:0;background:none"><div class="ic" style="margin:0">${I('globe')}</div></div>
           <div style="flex:1"><h2>From anywhere</h2><div class="small muted">Mobile data, work, a friend's house…</div></div>
-          ${S.local ? `<label class="switch"><input type="checkbox" data-act="tunnel" ${t.status === 'on' || t.status === 'starting' ? 'checked' : ''}><span class="track"></span></label>` : ''}</div>
+          ${isPC() ? `<label class="switch"><input type="checkbox" data-act="tunnel" ${t.status === 'on' || t.status === 'starting' ? 'checked' : ''}><span class="track"></span></label>` : ''}</div>
         ${t.status === 'on' ? `<div class="qr-box">${qrImg(t.url)}
             <div class="stack" style="flex:1;min-width:0;gap:10px">
               <div class="small muted">Your private internet address${t.provider ? ` (via ${esc(t.provider)})` : ''}:</div>
@@ -1367,7 +1388,7 @@ function pageDevices() {
             <p class="tiny dim">The address appears once it really works — this can take up to a minute.</p>`
         : t.status === 'error' ? `<div class="notice" style="margin-top:14px">${I('alert')}<div>${esc(t.error)}</div></div>`
         : `<p class="muted small" style="margin-top:14px">Turn this on to get a secure web address that works from any network — no router setup needed. Your PIN is always required.</p>
-           ${S.local ? '' : '<p class="small dim">Only the PC running YouDown can turn this on.</p>'}`}
+           ${isPC() ? '' : `<p class="small dim">${AND ? 'Not available in the phone app — the phone already downloads by itself. Use the PC version for access from anywhere.' : 'Only the PC running YouDown can turn this on.'}</p>`}`}
       </div>
     </div>
     <div class="card" style="margin-top:16px">
@@ -1443,7 +1464,7 @@ function pageSettings() {
       <div class="field-grid" style="margin-top:14px">
         <label class="field" style="grid-column:1/-1">Save files to
           <div class="row"><input class="input" data-setting="download_dir" value="${esc(s.download_dir)}" ${L ? 'disabled' : ''}>
-          ${S.local ? `<button class="btn" data-act="open-folder" title="Open folder">${I('folder', 'sm')}</button>` : ''}</div></label>
+          ${isPC() ? `<button class="btn" data-act="open-folder" title="Open folder">${I('folder', 'sm')}</button>` : ''}</div></label>
         <label class="field">Downloads at the same time${sel('concurrent', [[1, '1'], [2, '2'], [3, '3'], [4, '4'], [6, '6']])}</label>
         <label class="field">Save downloads to${sel('save_to', [['device', 'The device that asked'], ['library', 'Library on this PC']])}</label>
         <label class="field">Default type${sel('default_mode', [['video', 'Video'], ['audio', 'Audio'], ['subtitles', 'Subtitles']])}</label>
@@ -1476,7 +1497,7 @@ function pageSettings() {
       <div class="section-title" style="margin-top:20px">Helper programs <span style="text-transform:none;letter-spacing:0;font-weight:500">— downloaded automatically</span></div>
       ${Object.entries(tools).map(([k, t]) => `<div class="kv"><div class="k"><b>${esc(t.label)}</b><span class="mono" style="word-break:break-all">${t.state === 'downloading' ? 'Downloading… ' + Math.round(t.progress) + '%' : t.state === 'installing' ? 'Installing…' : t.state === 'error' ? 'Error: ' + esc(t.error) : t.path ? esc(t.path) : (k === 'cloudflared' ? 'Installed when you turn on internet access' : 'Not installed yet')}</span></div>
         <span class="dot ${t.state === 'ready' ? 'ok' : t.state === 'error' ? 'err' : t.state === 'missing' ? '' : 'warn live'}"></span>
-        ${S.local ? `<button class="btn sm ghost" data-act="tool-install" data-v="${k}" ${['downloading', 'installing'].includes(t.state) ? 'disabled' : ''}>${I('refresh', 'sm')} ${t.path ? 'Reinstall' : 'Install'}</button>` : ''}</div>`).join('')}
+        ${isPC() ? `<button class="btn sm ghost" data-act="tool-install" data-v="${k}" ${['downloading', 'installing'].includes(t.state) ? 'disabled' : ''}>${I('refresh', 'sm')} ${t.path ? 'Reinstall' : 'Install'}</button>` : ''}</div>`).join('')}
     </div>
 
     <div class="card" id="gdrive-card">
@@ -1669,15 +1690,18 @@ const ACT = {
   },
   'send-pick'(el) { sendPicker(el.dataset.id); },
   async 'check-updates'() { S.status.libs = await api('/api/update/check', { method: 'POST' }); S.status.libs.checking = true; renderPage(true); },
-  async 'app-update'() { try { S.status.app_update = await api('/api/update/app', { method: 'POST' }); if (S.status.app_update.error) toast(S.status.app_update.error, 'err'); } catch (e) { toast(e.message, 'err'); } },
+  async 'app-update'() {
+    if (AND && S.status.app_update && S.status.app_update.asset) { AND.openUrl(S.status.app_update.asset); return; }
+    try { S.status.app_update = await api('/api/update/app', { method: 'POST' }); if (S.status.app_update.error) toast(S.status.app_update.error, 'err'); } catch (e) { toast(e.message, 'err'); } },
   'tool-install'(el) { api(`/api/tools/${el.dataset.v}/install`, { method: 'POST' }).then(() => toast('Downloading…', 'info')); },
   async 'gdrive-connect'() {
-    const win = S.local ? window.open('about:blank', '_blank') : null;  // open now so popup blockers allow it
+    const win = S.local && !AND ? window.open('about:blank', '_blank') : null;  // open now so popup blockers allow it
     try {
       const r = await api('/api/gdrive/connect', { method: 'POST' });
       if (r.auth_url) {
         S.gdriveAuthUrl = r.auth_url;
-        if (win) win.location = r.auth_url; else window.open(r.auth_url, '_blank');
+        if (AND) AND.openUrl(r.auth_url);
+        else if (win) win.location = r.auth_url; else window.open(r.auth_url, '_blank');
       } else if (win) win.close();
       S.status.gdrive = r;
       renderPage(true);

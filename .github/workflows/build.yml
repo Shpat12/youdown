@@ -75,9 +75,84 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/*
 
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Version
+        id: ver
+        run: echo "version=$(python -c 'import youdown; print(youdown.__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android ffmpeg
+        id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: android-native
+          key: android-ffmpeg-${{ hashFiles('scripts/android/build_ffmpeg.sh') }}
+
+      - name: Build ffmpeg for Android (first time only, ~10 min)
+        if: steps.ffcache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq nasm pkg-config >/dev/null
+          bash scripts/android/build_ffmpeg.sh "$PWD/android-native"
+
+      - name: Bundle native programs and Python code
+        run: |
+          set -e
+          curl -fsSL --retry 5 -o android-native/libqjs.so https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-linux-aarch64
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp android-native/libffmpeg.so android-native/libffprobe.so android-native/libqjs.so android/app/src/main/jniLibs/arm64-v8a/
+          rm -rf android/app/src/main/python/youdown
+          cp -r youdown android/app/src/main/python/youdown
+          mkdir -p android/app/src/main/python/youdown/bundled_libs
+          pip download --no-deps --only-binary :all: -d android/app/src/main/python/youdown/bundled_libs yt-dlp yt-dlp-ejs
+          ls -la android/app/src/main/jniLibs/arm64-v8a android/app/src/main/python/youdown/bundled_libs
+
+      - name: Signing key
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KSPASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/youdown.jks"
+            echo "YD_KEYSTORE_FILE=$RUNNER_TEMP/youdown.jks" >> "$GITHUB_ENV"
+            echo "YD_KEYSTORE_PASSWORD=$KSPASS" >> "$GITHUB_ENV"
+            echo "Signing with the YouDown release key"
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret not set - this APK is signed with a temporary test key"
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: gradle -p android assembleRelease -PydVersion=${{ steps.ver.outputs.version }} --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/*.apk dist/YouDown-Android.apk
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YouDown-Android
+          path: dist/*.apk
+
   release:
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

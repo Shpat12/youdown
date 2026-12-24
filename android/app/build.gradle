@@ -1,0 +1,84 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'com.chaquo.python'
+}
+
+// version comes from youdown/__init__.py (CI passes it in)
+def appVersion = (project.findProperty("ydVersion") ?: "1.0.0").toString()
+def parts = appVersion.tokenize('.').collect { it.replaceAll('[^0-9]', '') ?: '0' }
+def appVersionCode = parts[0].toInteger() * 10000 + parts[1].toInteger() * 100 + parts[2].toInteger()
+
+android {
+    namespace 'app.youdown'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'app.youdown'
+        minSdk 24
+        targetSdk 34
+        versionCode appVersionCode
+        versionName appVersion
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    signingConfigs {
+        release {
+            // stable key from GitHub secrets (see README); falls back to the debug key for test builds
+            def ks = System.getenv("YD_KEYSTORE_FILE")
+            if (ks && new File(ks).exists()) {
+                storeFile file(ks)
+                storePassword System.getenv("YD_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("YD_KEY_ALIAS") ?: "youdown"
+                keyPassword System.getenv("YD_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig System.getenv("YD_KEYSTORE_FILE") ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+
+    // ffmpeg / ffprobe / qjs ship as lib*.so so Android extracts them somewhere executable
+    packaging {
+        jniLibs { useLegacyPackaging true }
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version "3.12"
+        pip {
+            install "starlette"
+            install "anyio"
+            install "sniffio"
+            install "idna"
+            install "uvicorn"
+            install "h11"
+            install "click"
+            install "qrcode"
+            install "certifi"
+            install "mutagen"
+            install "requests"
+            install "urllib3"
+            install "charset-normalizer"
+            install "typing-extensions"
+        }
+        extractPackages "youdown"
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.webkit:webkit:1.11.0'
+}

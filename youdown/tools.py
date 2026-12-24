@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 
 from . import events, net
-from .paths import IS_MAC, IS_WINDOWS, TOOLS_DIR
+from .paths import IS_ANDROID, IS_MAC, IS_WINDOWS, TOOLS_DIR
 
 log = logging.getLogger("youdown.tools")
 EXE = ".exe" if IS_WINDOWS else ""
@@ -69,7 +69,8 @@ def _sources(name: str):
 
 # binaries each tool provides
 BINARIES = {"ffmpeg": ["ffmpeg", "ffprobe"], "deno": ["deno"], "cloudflared": ["cloudflared"]}
-LABELS = {"ffmpeg": "FFmpeg", "deno": "Deno (YouTube helper)", "cloudflared": "Cloudflare Tunnel"}
+LABELS = {"ffmpeg": "FFmpeg", "deno": "QuickJS (YouTube helper)" if IS_ANDROID else "Deno (YouTube helper)",
+          "cloudflared": "Cloudflare Tunnel"}
 
 _locks = {k: threading.Lock() for k in BINARIES}
 status = {k: {"state": "unknown", "progress": 0, "error": "", "path": ""} for k in BINARIES}
@@ -90,8 +91,32 @@ def _local(binary: str) -> Path:
     return TOOLS_DIR / (binary + EXE)
 
 
+# Android: programs ship inside the APK as lib<name>.so (the only place apps may run binaries from)
+ANDROID_LIBS = {"ffmpeg": "libffmpeg.so", "ffprobe": "libffprobe.so", "qjs": "libqjs.so"}
+
+
+def prefetch_android():
+    """Link the bundled programs under their normal names so yt-dlp finds ffmpeg + ffprobe together."""
+    native = os.environ.get("YOUDOWN_NATIVE_DIR", "")
+    for name, lib in ANDROID_LIBS.items():
+        src = os.path.join(native, lib)
+        dst = TOOLS_DIR / name
+        if os.path.exists(src):
+            try:
+                if dst.is_symlink() or dst.exists():
+                    dst.unlink()
+                os.symlink(src, dst)
+            except OSError as e:
+                log.warning("Could not link %s: %s", name, e)
+    _publish()
+
+
 def find(name: str):
     """Path of the main binary of a tool, or None."""
+    if IS_ANDROID:
+        prog = {"ffmpeg": "ffmpeg", "deno": "qjs"}.get(name)
+        p = TOOLS_DIR / prog if prog else None
+        return p if p and os.path.exists(p) else None
     main = BINARIES[name][0]
     p = _local(main)
     if p.exists():
@@ -151,6 +176,11 @@ def _extract(archive: Path, kind: str, wanted: list):
 
 def install(name: str, force=False) -> Path:
     """Download a tool (blocking). Safe to call from several threads."""
+    if IS_ANDROID:
+        p = find(name)
+        if p:
+            return p
+        raise RuntimeError(f"{LABELS[name]} is not available in the phone app")
     with _locks[name]:
         if not force and _local(BINARIES[name][0]).exists():
             return _local(BINARIES[name][0])

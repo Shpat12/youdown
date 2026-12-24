@@ -10,16 +10,14 @@ import threading
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from .microapi import App, FileResponse, HTTPException, JSONResponse, Request, Response, StaticFiles, StreamingResponse
 
 from . import (APP_NAME, __version__, appupdate, auth, devices, events, gdrive, jobs, libs, library, netinfo,
                settings, tools, tunnel)
-from .paths import IS_MAC, IS_WINDOWS, WEB_DIR
+from .paths import IS_ANDROID, IS_MAC, IS_WINDOWS, WEB_DIR
 
 log = logging.getLogger("youdown.server")
-app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None)
+app = App()
 PORT = {"value": 8765}
 
 OPEN_PATHS = {"/api/ping", "/api/auth/login", "/api/auth/state"}
@@ -45,6 +43,9 @@ async def body(request: Request) -> dict:
 
 
 def local_only(request: Request):
+    if IS_ANDROID and request.url.path in ("/api/open-folder", "/api/tunnel/start") or "/reveal" in request.url.path:
+        if IS_ANDROID:
+            raise HTTPException(400, "Not available in the phone app")
     if not auth.is_local(request):
         raise HTTPException(403, "Only allowed on the PC running YouDown")
 
@@ -102,7 +103,7 @@ def server_info(request: Request = None) -> dict:
         "download_dir": str(settings.download_dir()),
         "is_local": auth.is_local(request) if request else False,
         "pin": settings.get("pin") if (request and auth.is_local(request)) else None,
-        "platform": sys.platform,
+        "platform": "android" if IS_ANDROID else sys.platform,
     }
 
 

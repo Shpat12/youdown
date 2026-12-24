@@ -71,9 +71,10 @@ def base_opts(job=None) -> dict:
         "concurrent_fragment_downloads": 4,
         "remote_components": ["ejs:github"],
     }
-    deno = tools.find("deno")
-    if deno:
-        opts["js_runtimes"] = {"deno": {"path": str(deno)}}
+    js = tools.find("deno")   # on Android this is QuickJS
+    if js:
+        kind = "quickjs" if js.name.startswith("qjs") else "deno"
+        opts["js_runtimes"] = {kind: {"path": str(js)}}
     ff = tools.ffmpeg_dir()
     if ff:
         opts["ffmpeg_location"] = ff

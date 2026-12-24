@@ -6,3 +6,10 @@ dist/
 .venv/
 venv/
 installer/Output/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/app/src/main/python/youdown/
+android-native/
+ffbuild/
